@@ -106,6 +106,32 @@ static int quality_from_name(const char *name) {
     return -1;
 }
 
+static int aspect_from_name(const char *name) {
+    if (text_equal(name, "native")) return SR_GRAPHICS_ASPECT_NATIVE;
+    if (text_equal(name, "16:9")) return SR_GRAPHICS_ASPECT_16_9;
+    if (text_equal(name, "16:10")) return SR_GRAPHICS_ASPECT_16_10;
+    if (text_equal(name, "4:3")) return SR_GRAPHICS_ASPECT_4_3;
+    if (text_equal(name, "stretch")) return SR_GRAPHICS_ASPECT_STRETCH;
+    return -1;
+}
+
+static int ui_scale_mode_from_name(const char *name) {
+    if (text_equal(name, "auto")) return SR_GRAPHICS_UI_SCALE_AUTO;
+    if (text_equal(name, "integer")) return SR_GRAPHICS_UI_SCALE_INTEGER;
+    if (text_equal(name, "sharp_bilinear"))
+        return SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR;
+    return -1;
+}
+
+static int input_mode_from_name(const char *name) {
+    if (text_equal(name, "auto")) return SR_GRAPHICS_INPUT_AUTO;
+    if (text_equal(name, "gamepad")) return SR_GRAPHICS_INPUT_GAMEPAD;
+    if (text_equal(name, "keyboard")) return SR_GRAPHICS_INPUT_KEYBOARD;
+    if (text_equal(name, "mouse_keyboard"))
+        return SR_GRAPHICS_INPUT_MOUSE_KEYBOARD;
+    return -1;
+}
+
 void sr_graphics_config_defaults(SrGraphicsConfig *config) {
     if (!config) return;
 #ifdef _WIN32
@@ -130,6 +156,10 @@ void sr_graphics_config_defaults(SrGraphicsConfig *config) {
     config->post_bloom_strength = 0.35f;
     config->post_crt_strength = 0.50f;
     config->post_lcd_strength = 0.50f;
+    config->aspect_mode = SR_GRAPHICS_ASPECT_NATIVE;
+    config->ui_scale = 1.00f;
+    config->ui_scale_mode = SR_GRAPHICS_UI_SCALE_AUTO;
+    config->input_mode = SR_GRAPHICS_INPUT_AUTO;
 }
 
 const char *sr_graphics_quality_name(int quality_mode) {
@@ -154,6 +184,36 @@ const char *sr_graphics_anti_aliasing_name(int anti_aliasing) {
     switch (anti_aliasing) {
         case SR_GRAPHICS_ANTI_ALIASING_OFF: return "off";
         case SR_GRAPHICS_ANTI_ALIASING_SMAA: return "smaa";
+        default: return NULL;
+    }
+}
+
+const char *sr_graphics_aspect_name(int aspect_mode) {
+    switch (aspect_mode) {
+        case SR_GRAPHICS_ASPECT_NATIVE: return "native";
+        case SR_GRAPHICS_ASPECT_16_9: return "16:9";
+        case SR_GRAPHICS_ASPECT_16_10: return "16:10";
+        case SR_GRAPHICS_ASPECT_4_3: return "4:3";
+        case SR_GRAPHICS_ASPECT_STRETCH: return "stretch";
+        default: return NULL;
+    }
+}
+
+const char *sr_graphics_ui_scale_mode_name(int ui_scale_mode) {
+    switch (ui_scale_mode) {
+        case SR_GRAPHICS_UI_SCALE_AUTO: return "auto";
+        case SR_GRAPHICS_UI_SCALE_INTEGER: return "integer";
+        case SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR: return "sharp_bilinear";
+        default: return NULL;
+    }
+}
+
+const char *sr_graphics_input_mode_name(int input_mode) {
+    switch (input_mode) {
+        case SR_GRAPHICS_INPUT_AUTO: return "auto";
+        case SR_GRAPHICS_INPUT_GAMEPAD: return "gamepad";
+        case SR_GRAPHICS_INPUT_KEYBOARD: return "keyboard";
+        case SR_GRAPHICS_INPUT_MOUSE_KEYBOARD: return "mouse_keyboard";
         default: return NULL;
     }
 }
@@ -467,6 +527,77 @@ int sr_graphics_config_parse(
             }
             seen |= setting;
             config->post_lcd_strength = parsed;
+        } else if (text_equal(name, "aspect_mode")) {
+            int aspect_mode = aspect_from_name(value);
+            setting = 8192u;
+            if (aspect_mode < 0) {
+                set_error(
+                    error, error_size, line_number,
+                    "expected native, 16:9, 16:10, 4:3, or stretch", value);
+                return 0;
+            }
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            seen |= setting;
+            config->aspect_mode = aspect_mode;
+        } else if (text_equal(name, "ui_scale")) {
+            float parsed = 0.0f;
+            setting = 16384u;
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            if (!parse_float_range(
+                    value, SR_GRAPHICS_UI_SCALE_MIN,
+                    SR_GRAPHICS_UI_SCALE_MAX, &parsed)) {
+                set_error(
+                    error, error_size, line_number,
+                    "ui_scale must be a float from 0.50 to 4.00", value);
+                return 0;
+            }
+            seen |= setting;
+            config->ui_scale = parsed;
+        } else if (text_equal(name, "ui_scale_mode")) {
+            int mode = ui_scale_mode_from_name(value);
+            setting = 32768u;
+            if (mode < 0) {
+                set_error(
+                    error, error_size, line_number,
+                    "expected auto, integer, or sharp_bilinear", value);
+                return 0;
+            }
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            seen |= setting;
+            config->ui_scale_mode = mode;
+        } else if (text_equal(name, "input_mode")) {
+            int mode = input_mode_from_name(value);
+            setting = 65536u;
+            if (mode < 0) {
+                set_error(
+                    error, error_size, line_number,
+                    "expected auto, gamepad, keyboard, or mouse_keyboard",
+                    value);
+                return 0;
+            }
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            seen |= setting;
+            config->input_mode = mode;
         } else {
             set_error(
                 error, error_size, line_number,
@@ -609,28 +740,18 @@ const char *sr_graphics_config_path(void) {
     return s_config_path;
 }
 
-int sr_graphics_config_save(
+static int validate_config(
     const SrGraphicsConfig *config, char *error, size_t error_size) {
-    char temporary[1100];
-    const char *renderer;
-    const char *quality;
-    const char *anti_aliasing;
-    FILE *file;
-    int length;
-    int ok;
-
-    if (error && error_size) error[0] = 0;
-    if (!s_initialized || !config || !s_config_path[0]) {
-        set_error(
-            error, error_size, 0,
-            "graphics config cannot be saved", NULL);
-        return 0;
-    }
-    renderer = sr_graphics_renderer_name(config->renderer);
-    quality = sr_graphics_quality_name(config->quality_mode);
-    anti_aliasing =
+    const char *renderer = sr_graphics_renderer_name(config->renderer);
+    const char *quality = sr_graphics_quality_name(config->quality_mode);
+    const char *anti_aliasing =
         sr_graphics_anti_aliasing_name(config->anti_aliasing);
-    if (!renderer || !quality || !anti_aliasing ||
+    const char *aspect = sr_graphics_aspect_name(config->aspect_mode);
+    const char *ui_scale_mode =
+        sr_graphics_ui_scale_mode_name(config->ui_scale_mode);
+    const char *input_mode = sr_graphics_input_mode_name(config->input_mode);
+    if (!renderer || !quality || !anti_aliasing || !aspect ||
+        !ui_scale_mode || !input_mode ||
         config->internal_resolution < SR_GRAPHICS_SCALE_MIN ||
         config->internal_resolution > SR_GRAPHICS_SCALE_MAX ||
         config->texture_scale < SR_TEXTURE_SCALE_MIN ||
@@ -642,12 +763,62 @@ int sr_graphics_config_save(
         !valid_float_range(config->post_bloom_threshold, 0.0f, 2.0f) ||
         !valid_float_range(config->post_bloom_strength, 0.0f, 2.0f) ||
         !valid_float_range(config->post_crt_strength, 0.0f, 1.0f) ||
-        !valid_float_range(config->post_lcd_strength, 0.0f, 1.0f)) {
+        !valid_float_range(config->post_lcd_strength, 0.0f, 1.0f) ||
+        !valid_float_range(
+            config->ui_scale, SR_GRAPHICS_UI_SCALE_MIN,
+            SR_GRAPHICS_UI_SCALE_MAX)) {
         set_error(
             error, error_size, 0,
             "graphics config contains invalid values", NULL);
         return 0;
     }
+    return 1;
+}
+
+int sr_graphics_config_set_live(
+    const SrGraphicsConfig *config, char *error, size_t error_size) {
+    if (error && error_size) error[0] = 0;
+    if (!s_initialized || !config) {
+        set_error(
+            error, error_size, 0,
+            "graphics config is not initialized", NULL);
+        return 0;
+    }
+    if (!validate_config(config, error, error_size))
+        return 0;
+    s_config = *config;
+    return 1;
+}
+
+int sr_graphics_config_save(
+    const SrGraphicsConfig *config, char *error, size_t error_size) {
+    char temporary[1100];
+    const char *renderer;
+    const char *quality;
+    const char *anti_aliasing;
+    const char *aspect;
+    const char *ui_scale_mode;
+    const char *input_mode;
+    FILE *file;
+    int length;
+    int ok;
+
+    if (error && error_size) error[0] = 0;
+    if (!s_initialized || !config || !s_config_path[0]) {
+        set_error(
+            error, error_size, 0,
+            "graphics config cannot be saved", NULL);
+        return 0;
+    }
+    if (!validate_config(config, error, error_size))
+        return 0;
+    renderer = sr_graphics_renderer_name(config->renderer);
+    quality = sr_graphics_quality_name(config->quality_mode);
+    anti_aliasing =
+        sr_graphics_anti_aliasing_name(config->anti_aliasing);
+    aspect = sr_graphics_aspect_name(config->aspect_mode);
+    ui_scale_mode = sr_graphics_ui_scale_mode_name(config->ui_scale_mode);
+    input_mode = sr_graphics_input_mode_name(config->input_mode);
     length = snprintf(
         temporary, sizeof(temporary), "%s.tmp", s_config_path);
     if (length < 0 || (size_t)length >= sizeof(temporary)) {
@@ -665,7 +836,7 @@ int sr_graphics_config_save(
     }
     ok = fprintf(
             file,
-        "# PSP recomp graphics config v5\n"
+        "# PSP recomp graphics config v6\n"
         "renderer = %s\n"
         "quality = %s\n"
         "internal_resolution = %u\n"
@@ -678,7 +849,11 @@ int sr_graphics_config_save(
         "post_bloom_threshold = %.2f\n"
         "post_bloom_strength = %.2f\n"
         "post_crt_strength = %.2f\n"
-        "post_lcd_strength = %.2f\n",
+        "post_lcd_strength = %.2f\n"
+        "aspect_mode = %s\n"
+        "ui_scale = %.2f\n"
+        "ui_scale_mode = %s\n"
+        "input_mode = %s\n",
         renderer, quality, config->internal_resolution,
         config->texture_scale, config->d3d12_full_rate,
         anti_aliasing, config->skip_startup ? "on" : "off",
@@ -687,7 +862,11 @@ int sr_graphics_config_save(
         config->post_bloom_threshold,
         config->post_bloom_strength,
         config->post_crt_strength,
-        config->post_lcd_strength) > 0 &&
+        config->post_lcd_strength,
+        aspect,
+        config->ui_scale,
+        ui_scale_mode,
+        input_mode) > 0 &&
          sr_file_commit(file);
     if (fclose(file) != 0) ok = 0;
     if (!ok) {
@@ -793,11 +972,9 @@ int sr_graphics_effective_scale(
     return 1;
 }
 
-int sr_graphics_post_plan(
-    const SrGraphicsConfig *config, SrPostChainPlan *plan,
+static int build_post_plan(
+    const SrGraphicsConfig *config, const char *spec, SrPostChainPlan *plan,
     char *error, size_t error_size) {
-    const char *env_override = getenv("SR_POST_CHAIN");
-    const char *spec;
     int include_smaa;
 
     if (error && error_size) error[0] = '\0';
@@ -806,9 +983,6 @@ int sr_graphics_post_plan(
         return 0;
     }
 
-    spec = (env_override && env_override[0])
-        ? env_override
-        : config->post_chain;
     include_smaa = (config->anti_aliasing == SR_GRAPHICS_ANTI_ALIASING_SMAA);
     if (!sr_post_parse_chain(spec, include_smaa, plan, error, error_size))
         return 0;
@@ -819,4 +993,21 @@ int sr_graphics_post_plan(
     plan->crt_strength = config->post_crt_strength;
     plan->lcd_strength = config->post_lcd_strength;
     return 1;
+}
+
+int sr_graphics_post_plan_config(
+    const SrGraphicsConfig *config, SrPostChainPlan *plan,
+    char *error, size_t error_size) {
+    return build_post_plan(
+        config, config ? config->post_chain : NULL, plan, error, error_size);
+}
+
+int sr_graphics_post_plan(
+    const SrGraphicsConfig *config, SrPostChainPlan *plan,
+    char *error, size_t error_size) {
+    const char *env_override = getenv("SR_POST_CHAIN");
+    const char *spec = (env_override && env_override[0])
+        ? env_override
+        : (config ? config->post_chain : NULL);
+    return build_post_plan(config, spec, plan, error, error_size);
 }

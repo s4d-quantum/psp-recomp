@@ -304,6 +304,10 @@ int main(void) {
     config.post_bloom_strength = 0.40f;
     config.post_crt_strength = 0.55f;
     config.post_lcd_strength = 0.25f;
+    config.aspect_mode = SR_GRAPHICS_ASPECT_16_9;
+    config.ui_scale = 1.75f;
+    config.ui_scale_mode = SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR;
+    config.input_mode = SR_GRAPHICS_INPUT_MOUSE_KEYBOARD;
     check_true(
         "save graphics config",
         sr_graphics_config_save(&config, error, sizeof(error)));
@@ -379,6 +383,21 @@ int main(void) {
             check_true(
                 "saved post_lcd_strength text",
                 strstr(text, "post_lcd_strength = 0.25") != NULL);
+            check_true(
+                "saved v6 header text",
+                strstr(text, "# PSP recomp graphics config v6") != NULL);
+            check_true(
+                "saved aspect_mode text",
+                strstr(text, "aspect_mode = 16:9") != NULL);
+            check_true(
+                "saved ui_scale text",
+                strstr(text, "ui_scale = 1.75") != NULL);
+            check_true(
+                "saved ui_scale_mode text",
+                strstr(text, "ui_scale_mode = sharp_bilinear") != NULL);
+            check_true(
+                "saved input_mode text",
+                strstr(text, "input_mode = mouse_keyboard") != NULL);
             {
                 SrGraphicsConfig roundtrip;
                 sr_graphics_config_defaults(&roundtrip);
@@ -389,6 +408,21 @@ int main(void) {
                 check_true(
                     "roundtrip post_chain",
                     strcmp(roundtrip.post_chain, "bloom,crt") == 0);
+                check_u32(
+                    "roundtrip aspect_mode",
+                    (uint32_t)roundtrip.aspect_mode,
+                    SR_GRAPHICS_ASPECT_16_9);
+                check_true(
+                    "roundtrip ui_scale",
+                    roundtrip.ui_scale > 1.74f && roundtrip.ui_scale < 1.76f);
+                check_u32(
+                    "roundtrip ui_scale_mode",
+                    (uint32_t)roundtrip.ui_scale_mode,
+                    SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR);
+                check_u32(
+                    "roundtrip input_mode",
+                    (uint32_t)roundtrip.input_mode,
+                    SR_GRAPHICS_INPUT_MOUSE_KEYBOARD);
             }
         }
     }
@@ -405,7 +439,76 @@ int main(void) {
             sr_graphics_post_plan(&config, &plan, error, sizeof(error)));
         check_u32("post plan override count", (uint32_t)plan.count, 2);
         check_u32("post plan override pass 1", (uint32_t)plan.passes[1].kind, SR_POST_PASS_LCD);
+        check_true(
+            "post plan config ignores env override",
+            sr_graphics_post_plan_config(&config, &plan, error, sizeof(error)));
+        check_u32("post plan config count", (uint32_t)plan.count, 3);
+        check_u32("post plan config pass 1", (uint32_t)plan.passes[1].kind, SR_POST_PASS_BLOOM);
         check_true("clear post chain override", sr_test_set_env("SR_POST_CHAIN", NULL));
+    }
+    {
+        SrGraphicsConfig v5;
+        sr_graphics_config_defaults(&v5);
+        check_true(
+            "v5 config backwards compat",
+            sr_graphics_config_parse(
+                &v5,
+                "# PSP recomp graphics config v5\n"
+                "renderer = vk\n"
+                "post_chain = cas\n",
+                error, sizeof(error)));
+        check_u32("v5 default aspect_mode", (uint32_t)v5.aspect_mode, SR_GRAPHICS_ASPECT_NATIVE);
+        check_true("v5 default ui_scale", v5.ui_scale > 0.99f && v5.ui_scale < 1.01f);
+        check_u32("v5 default ui_scale_mode", (uint32_t)v5.ui_scale_mode, SR_GRAPHICS_UI_SCALE_AUTO);
+        check_u32("v5 default input_mode", (uint32_t)v5.input_mode, SR_GRAPHICS_INPUT_AUTO);
+
+        SrGraphicsConfig parsed;
+        sr_graphics_config_defaults(&parsed);
+        check_true(
+            "parse valid new overlay fields",
+            sr_graphics_config_parse(
+                &parsed,
+                "aspect_mode = 16:10\n"
+                "ui_scale = 2.0\n"
+                "ui_scale_mode = integer\n"
+                "input_mode = gamepad\n",
+                error, sizeof(error)));
+        check_u32("parsed aspect 16:10", (uint32_t)parsed.aspect_mode, SR_GRAPHICS_ASPECT_16_10);
+        check_true("parsed ui_scale 2.0", parsed.ui_scale > 1.99f && parsed.ui_scale < 2.01f);
+        check_u32("parsed ui_scale_mode integer", (uint32_t)parsed.ui_scale_mode, SR_GRAPHICS_UI_SCALE_INTEGER);
+        check_u32("parsed input_mode gamepad", (uint32_t)parsed.input_mode, SR_GRAPHICS_INPUT_GAMEPAD);
+
+        sr_graphics_config_defaults(&parsed);
+        check_true(
+            "reject invalid aspect_mode",
+            !sr_graphics_config_parse(&parsed, "aspect_mode = 21:9\n", error, sizeof(error)));
+        check_true(
+            "reject low ui_scale",
+            !sr_graphics_config_parse(&parsed, "ui_scale = 0.25\n", error, sizeof(error)));
+        check_true(
+            "reject high ui_scale",
+            !sr_graphics_config_parse(&parsed, "ui_scale = 5.0\n", error, sizeof(error)));
+        check_true(
+            "reject invalid input_mode",
+            !sr_graphics_config_parse(&parsed, "input_mode = touch\n", error, sizeof(error)));
+        check_true(
+            "reject duplicate aspect_mode",
+            !sr_graphics_config_parse(
+                &parsed, "aspect_mode = 4:3\naspect_mode = stretch\n", error, sizeof(error)));
+
+        sr_graphics_config_defaults(&parsed);
+        parsed.aspect_mode = SR_GRAPHICS_ASPECT_4_3;
+        check_true(
+            "set_live valid config",
+            sr_graphics_config_set_live(&parsed, error, sizeof(error)));
+        check_u32(
+            "set_live reflected",
+            (uint32_t)sr_graphics_config_get()->aspect_mode,
+            SR_GRAPHICS_ASPECT_4_3);
+        parsed.aspect_mode = 999;
+        check_true(
+            "set_live rejects invalid config",
+            !sr_graphics_config_set_live(&parsed, error, sizeof(error)));
     }
     check_true(
         "set scale override",

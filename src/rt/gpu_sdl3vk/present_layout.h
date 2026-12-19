@@ -22,6 +22,9 @@ typedef struct SrVkExtent {
     uint32_t height;
 } SrVkExtent;
 
+int sr_vk_present_rect_aspect(
+    uint32_t output_width, uint32_t output_height, int aspect_mode,
+    SrVkPresentRect *rect);
 int sr_vk_present_rect(
     uint32_t output_width, uint32_t output_height,
     SrVkPresentRect *rect);

@@ -272,6 +272,7 @@ static void set_environment(const char *name, const char *value) {
  *   --texrep-allow-vram  also key/replace VRAM-sourced textures (SR_TEXREP_ALLOW_VRAM=1)
  *   --post-chain <list>  comma-separated Vulkan post-processing passes (SR_POST_CHAIN)
  *   --post-shader-dir <d> directory searched first for custom post *.spv shaders (SR_POST_SHADER_DIR)
+ *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
     int argc, char **argv, const char **log_path,
@@ -355,6 +356,10 @@ static int take_player_options(
         }
         if (strcmp(name, "--fullscreen") == 0) {
             set_environment("SR_FULLSCREEN", "1");
+            continue;
+        }
+        if (strcmp(name, "--overlay") == 0) {
+            set_environment("SR_OVERLAY_OPEN", "1");
             continue;
         }
         if (strcmp(name, "--headless") == 0) {

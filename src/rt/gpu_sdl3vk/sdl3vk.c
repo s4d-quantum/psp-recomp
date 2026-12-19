@@ -18,16 +18,19 @@
 
 #include "sdl3vk.h"
 #include "ge_gpu.h"
+#include "imgui_vk.h"
 #include "pipeline_cache_vk.h"
 #include "post_vk.h"
 #include "present_cache.h"
 #include "present_layout.h"
 #include "../audio.h"
 #include "../host_lifecycle.h"
+#include "../input_config.h"
 #include "../input_sdl.h"
 #include "../graphics_config.h"
 #include "../platform.h"
 #include "../recomp.h"
+#include "../settings_overlay_state.h"
 #include "../window_mode.h"
 
 #include <SDL3/SDL.h>
@@ -104,6 +107,10 @@ static SrPostChainPlan s_post_plan;
 static int s_post_enabled;
 static uint32_t s_post_width;
 static uint32_t s_post_height;
+static SrSettingsOverlayState s_overlay;
+static int s_smaa_supported;
+static int s_post_supported;
+static int s_overlay_start_open;
 static SrHostLifecycle s_lifecycle;
 static SDL_AtomicInt s_system_suspended;
 static SDL_AtomicInt s_system_suspend_requested;
@@ -351,6 +358,7 @@ static int write_capture(
 /* ---- swapchain ---------------------------------------------------------------------- */
 
 static void destroy_swapchain(void) {
+    sr_vk_imgui_release_swapchain();
     if (s_swap) { vkDestroySwapchainKHR(s_dev, s_swap, NULL); s_swap = VK_NULL_HANDLE; }
 }
 
@@ -431,10 +439,17 @@ static int create_swapchain(void) {
     sci.clipped          = VK_TRUE;
     sci.oldSwapchain     = old;
     VK_TRY(vkCreateSwapchainKHR(s_dev, &sci, NULL, &s_swap));
+    sr_vk_imgui_release_swapchain();
     if (old) vkDestroySwapchainKHR(s_dev, old, NULL);
 
     s_swap_n = 8;
     VK_TRY(vkGetSwapchainImagesKHR(s_dev, s_swap, &s_swap_n, s_swap_img));
+    if (sr_vk_imgui_is_initialized()) {
+        if (!sr_vk_imgui_rebuild_swapchain(
+                s_swap_fmt, s_swap_ext, s_swap_img, s_swap_n)) {
+            fprintf(stderr, "sdl3vk: imgui swapchain rebuild failed\n");
+        }
+    }
     return 1;
 }
 
@@ -566,6 +581,14 @@ int sdl3vk_init(const char *title) {
     s_post_enabled = 0;
     s_post_width = 0;
     s_post_height = 0;
+    s_smaa_supported = 0;
+    s_post_supported = 0;
+    {
+        const char *open_env = getenv("SR_OVERLAY_OPEN");
+        s_overlay_start_open =
+            open_env && open_env[0] && strcmp(open_env, "0") != 0;
+    }
+    sr_overlay_state_init(&s_overlay, NULL);
     memset(&s_pipeline_cache, 0, sizeof(s_pipeline_cache));
     sr_vk_present_invalidate(&s_present_cache);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
@@ -735,14 +758,16 @@ int sdl3vk_init(const char *title) {
                 return 0;
             }
         }
-        if (s_post_plan.uses_smaa && !caps.smaa_supported) {
+        s_smaa_supported = caps.smaa_supported;
+        s_post_supported = sr_vk_post_supported(s_pdev);
+        if (s_post_plan.uses_smaa && !s_smaa_supported) {
             fprintf(
                 stderr,
                 "sdl3vk: SMAA required Vulkan image formats are "
                 "unsupported\n");
             return 0;
         }
-        if (s_post_plan.has_non_smaa && !sr_vk_post_supported(s_pdev)) {
+        if (s_post_plan.has_non_smaa && !s_post_supported) {
             fprintf(
                 stderr,
                 "sdl3vk: post-processing required Vulkan image formats are "
@@ -750,6 +775,27 @@ int sdl3vk_init(const char *title) {
             return 0;
         }
         s_post_enabled = (s_post_plan.count > 0);
+        sr_overlay_state_init(&s_overlay, graphics);
+        {
+            const char *env_post = getenv("SR_POST_CHAIN");
+            if (env_post && env_post[0]) {
+                if (strcmp(env_post, "off") == 0 ||
+                    strcmp(env_post, "none") == 0) {
+                    s_overlay.draft.post_chain[0] = '\0';
+                    s_overlay.draft.anti_aliasing =
+                        SR_GRAPHICS_ANTI_ALIASING_OFF;
+                } else {
+                    snprintf(
+                        s_overlay.draft.post_chain,
+                        sizeof(s_overlay.draft.post_chain),
+                        "%s", env_post);
+                    s_overlay.draft.anti_aliasing = s_post_plan.uses_smaa
+                        ? SR_GRAPHICS_ANTI_ALIASING_SMAA
+                        : SR_GRAPHICS_ANTI_ALIASING_OFF;
+                }
+                sr_overlay_state_sync_passes_from_config(&s_overlay);
+            }
+        }
         fprintf(
             stderr,
             "graphics: %s quality -> %ux internal, %ux textures, "
@@ -921,6 +967,25 @@ int sdl3vk_init(const char *title) {
         s_pad ? "yes" : "no", s_timestamp_pool ? "yes" : "no",
         s_post_plan.uses_smaa ? "enabled" : "off",
         s_post_plan.count);
+    if (s_overlay_start_open) {
+        SrVkImguiInitInfo imgui_info = {0};
+        imgui_info.window = s_win;
+        imgui_info.instance = s_inst;
+        imgui_info.physical_device = s_pdev;
+        imgui_info.device = s_dev;
+        imgui_info.queue_family = s_qfam;
+        imgui_info.queue = s_queue;
+        imgui_info.pipeline_cache = s_pipeline_cache.handle;
+        imgui_info.swap_format = s_swap_fmt;
+        imgui_info.swap_extent = s_swap_ext;
+        imgui_info.swap_images = s_swap_img;
+        imgui_info.swap_image_count = s_swap_n;
+        if (sr_vk_imgui_init(&imgui_info)) {
+            sr_overlay_state_set_visible(&s_overlay, 1);
+        } else {
+            fprintf(stderr, "sdl3vk: --overlay requested but Dear ImGui init failed\n");
+        }
+    }
     return 1;
 }
 
@@ -938,6 +1003,97 @@ static void toggle_fullscreen(void) {
             stderr, "sdl3vk: fullscreen toggle failed: %s\n",
             SDL_GetError());
     }
+}
+
+static void toggle_settings_overlay(void) {
+    if (!s_overlay.visible && !sr_vk_imgui_is_initialized()) {
+        SrVkImguiInitInfo imgui_info = {0};
+        imgui_info.window = s_win;
+        imgui_info.instance = s_inst;
+        imgui_info.physical_device = s_pdev;
+        imgui_info.device = s_dev;
+        imgui_info.queue_family = s_qfam;
+        imgui_info.queue = s_queue;
+        imgui_info.pipeline_cache = s_pipeline_cache.handle;
+        imgui_info.swap_format = s_swap_fmt;
+        imgui_info.swap_extent = s_swap_ext;
+        imgui_info.swap_images = s_swap_img;
+        imgui_info.swap_image_count = s_swap_n;
+        if (!sr_vk_imgui_init(&imgui_info)) {
+            fprintf(stderr, "sdl3vk: Dear ImGui overlay unavailable in this build\n");
+            return;
+        }
+    }
+    sr_overlay_state_toggle(&s_overlay);
+}
+
+static int apply_overlay_live_changes(uint32_t displayw, uint32_t displayh) {
+    SrPostChainPlan new_plan;
+    SrPostChainPlan prev_plan = s_post_plan;
+    int prev_enabled = s_post_enabled;
+    int post_changed = 0;
+    char error[256];
+
+    if (!sr_overlay_state_apply_live(
+            &s_overlay, &new_plan, &post_changed, error, sizeof(error))) {
+        sr_overlay_state_set_status(&s_overlay, 1, error);
+        return 0;
+    }
+
+    if (new_plan.uses_smaa && !s_smaa_supported) {
+        s_post_plan = prev_plan;
+        s_post_enabled = prev_enabled;
+        sr_overlay_state_set_status(
+            &s_overlay, 1, "SMAA is not supported by this Vulkan device");
+        return 0;
+    }
+    if (new_plan.has_non_smaa && !s_post_supported) {
+        s_post_plan = prev_plan;
+        s_post_enabled = prev_enabled;
+        sr_overlay_state_set_status(
+            &s_overlay, 1, "Post-processing formats are not supported by this GPU");
+        return 0;
+    }
+
+    if (post_changed) {
+        if (new_plan.count > 0) {
+            if (!sr_vk_post_prepare(
+                    s_pdev, s_dev, s_queue, s_qfam,
+                    s_pipeline_cache.handle,
+                    &new_plan, displayw, displayh)) {
+                s_post_plan = prev_plan;
+                s_post_enabled = prev_enabled;
+                if (prev_enabled && prev_plan.count > 0) {
+                    (void)sr_vk_post_prepare(
+                        s_pdev, s_dev, s_queue, s_qfam,
+                        s_pipeline_cache.handle,
+                        &prev_plan, displayw, displayh);
+                }
+                sr_overlay_state_set_status(
+                    &s_overlay, 1,
+                    "Failed to apply post chain (check stderr / .spv path)");
+                return 0;
+            }
+            s_post_plan = new_plan;
+            s_post_enabled = 1;
+            s_post_width = displayw;
+            s_post_height = displayh;
+        } else {
+            s_post_plan = new_plan;
+            s_post_enabled = 0;
+        }
+    }
+
+    if (!sr_graphics_config_set_live(&s_overlay.draft, error, sizeof(error))) {
+        sr_overlay_state_set_status(&s_overlay, 1, error);
+        return 0;
+    }
+    sr_overlay_state_set_status(
+        &s_overlay, 0,
+        s_overlay.restart_required
+            ? "Applied live changes (restart needed for graphics changes)"
+            : "Applied live changes");
+    return 1;
 }
 
 static void poll_input(int *quit, int *redraw) {
@@ -962,6 +1118,9 @@ static void poll_input(int *quit, int *redraw) {
             : SR_HOST_SYSTEM_RESUME,
         redraw);
     while (SDL_PollEvent(&ev)) {
+        if (sr_vk_imgui_is_initialized() && s_overlay.visible) {
+            sr_vk_imgui_process_event(&ev);
+        }
         if ((ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST) ||
             (ev.type >= SDL_EVENT_DISPLAY_FIRST && ev.type <= SDL_EVENT_DISPLAY_LAST))
             *redraw = 1;
@@ -981,7 +1140,19 @@ static void poll_input(int *quit, int *redraw) {
                 SR_HOST_SYSTEM_RESUME, redraw);
             break;
         case SDL_EVENT_KEY_DOWN:
-            if (ev.key.key == SDLK_ESCAPE) *quit = 1;
+            if (!ev.key.repeat && ev.key.key == SDLK_F1) {
+                toggle_settings_overlay();
+                *redraw = 1;
+                break;
+            }
+            if (ev.key.key == SDLK_ESCAPE) {
+                if (s_overlay.visible) {
+                    sr_overlay_state_set_visible(&s_overlay, 0);
+                    *redraw = 1;
+                    break;
+                }
+                *quit = 1;
+            }
             if (!ev.key.repeat &&
                 (ev.key.key == SDLK_F11 ||
                  (ev.key.key == SDLK_F &&
@@ -1050,13 +1221,19 @@ static void poll_input(int *quit, int *redraw) {
     }
     const bool *k = SDL_GetKeyboardState(NULL);
     Uint32 mouse = SDL_GetMouseState(NULL, NULL);
+    int block_kb = sr_overlay_state_blocks_keyboard(
+        &s_overlay, sr_vk_imgui_want_capture_keyboard());
+    int block_mouse = sr_overlay_state_blocks_mouse(
+        &s_overlay, sr_vk_imgui_want_capture_mouse());
     s_buttons = sr_input_buttons(
-        sr_input_sdl_key_down, (void *)k,
-        sr_input_sdl_mouse_down, &mouse,
+        block_kb ? NULL : sr_input_sdl_key_down, (void *)k,
+        block_mouse ? NULL : sr_input_sdl_mouse_down, &mouse,
         s_pad ? sr_input_sdl_pad_down : NULL, s_pad);
     int key_x = 0, key_y = 0;
-    sr_input_keyboard_axis(
-        sr_input_sdl_key_down, (void *)k, &key_x, &key_y);
+    if (!block_kb) {
+        sr_input_keyboard_axis(
+            sr_input_sdl_key_down, (void *)k, &key_x, &key_y);
+    }
     int pad_x =
         s_pad ? SDL_GetGamepadAxis(s_pad, SDL_GAMEPAD_AXIS_LEFTX) : 0;
     int pad_y =
@@ -1145,6 +1322,62 @@ static int present_common(
     }
     poll_input(&quit, &redraw);
     if (quit) return 0;
+    int overlay_render = 0;
+    if (s_overlay.visible || s_overlay.was_visible) {
+        redraw = 1;
+    }
+    s_overlay.was_visible = s_overlay.visible;
+    if (s_overlay.visible && sr_vk_imgui_is_initialized()) {
+        const char *cfg_path = sr_graphics_config_path();
+        SrVkImguiFrameInfo frame_info = {0};
+        SrVkImguiActions actions = {0};
+        frame_info.smaa_supported = s_smaa_supported;
+        frame_info.post_supported = s_post_supported;
+        frame_info.gamepad_connected = s_pad != NULL;
+        frame_info.is_fullscreen =
+            s_win && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_FULLSCREEN) != 0;
+        frame_info.can_save_config = cfg_path && cfg_path[0] != '\0';
+        frame_info.swap_width = s_swap_ext.width;
+        frame_info.swap_height = s_swap_ext.height;
+        frame_info.source_width = (uint32_t)displayw;
+        frame_info.source_height = (uint32_t)displayh;
+        frame_info.last_gpu_ms = s_last_gpu_ms;
+        frame_info.graphics_config_path = cfg_path;
+        frame_info.input_config_path = sr_input_config_path();
+        if (sr_vk_imgui_build_frame(&s_overlay, &frame_info, &actions)) {
+            if (actions.toggle_fullscreen) {
+                toggle_fullscreen();
+            }
+            if (actions.reset_requested) {
+                sr_overlay_state_reset_defaults(&s_overlay);
+                actions.live_changed = 1;
+            }
+            if (actions.live_changed) {
+                (void)apply_overlay_live_changes(
+                    (uint32_t)displayw, (uint32_t)displayh);
+            }
+            if (actions.save_requested) {
+                char save_error[256];
+                if (apply_overlay_live_changes(
+                        (uint32_t)displayw, (uint32_t)displayh)) {
+                    if (sr_graphics_config_save(
+                            &s_overlay.draft, save_error,
+                            sizeof(save_error))) {
+                        s_overlay.dirty = 0;
+                        sr_overlay_state_set_status(
+                            &s_overlay, 0, "Saved to graphics.ini");
+                    } else {
+                        sr_overlay_state_set_status(
+                            &s_overlay, 1, save_error);
+                    }
+                }
+            }
+            if (actions.close_requested) {
+                sr_overlay_state_set_visible(&s_overlay, 0);
+            }
+            overlay_render = s_overlay.visible != 0;
+        }
+    }
     if (s_post_enabled &&
         !sr_vk_post_prepare(
             s_pdev, s_dev, s_queue, s_qfam,
@@ -1302,8 +1535,10 @@ static int present_common(
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         SrVkPresentRect rect;
-        if (!sr_vk_present_rect(
-                s_swap_ext.width, s_swap_ext.height, &rect)) {
+        const SrGraphicsConfig *cfg = sr_graphics_config_get();
+        int aspect_mode = cfg ? cfg->aspect_mode : SR_GRAPHICS_ASPECT_NATIVE;
+        if (!sr_vk_present_rect_aspect(
+                s_swap_ext.width, s_swap_ext.height, aspect_mode, &rect)) {
             fprintf(stderr, "sdl3vk: invalid swapchain extent\n");
             return -2;
         }
@@ -1325,9 +1560,27 @@ static int present_common(
                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1, &blt, VK_FILTER_LINEAR);
-        barrier(s_cmd, s_swap_img[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                VK_ACCESS_TRANSFER_WRITE_BIT, 0,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        if (overlay_render) {
+            barrier(s_cmd, s_swap_img[idx],
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+            if (!sr_vk_imgui_record(s_cmd, idx)) {
+                fprintf(stderr, "sdl3vk: imgui overlay record failed\n");
+                return -2;
+            }
+        } else {
+            barrier(s_cmd, s_swap_img[idx],
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        }
         if (s_timestamp_pool) {
             vkCmdWriteTimestamp(
                 s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -1339,7 +1592,10 @@ static int present_common(
             return -2;
         }
 
-        VkPipelineStageFlags wait_st = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkPipelineStageFlags wait_st = overlay_render
+            ? (VK_PIPELINE_STAGE_TRANSFER_BIT |
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+            : VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &s_sem_acq;
@@ -1516,6 +1772,20 @@ void sdl3vk_shutdown(void) {
     s_present_reused = 0;
     sr_vk_present_invalidate(&s_present_cache);
     if (s_dev) vkDeviceWaitIdle(s_dev);
+    if (sr_vk_imgui_is_initialized()) {
+        SrVkImguiStats imgui_stats;
+        sr_vk_imgui_get_stats(&imgui_stats);
+        if (imgui_stats.frames_rendered > 0) {
+            fprintf(
+                stderr,
+                "sdl3vk: imgui rendered %llu frame(s) "
+                "(last draw: %u verts, %u indices)\n",
+                (unsigned long long)imgui_stats.frames_rendered,
+                imgui_stats.last_draw_verts,
+                imgui_stats.last_draw_indices);
+        }
+        sr_vk_imgui_shutdown();
+    }
     destroy_swapchain();
     sr_vk_post_shutdown();
     sr_vk_smaa_shutdown();
