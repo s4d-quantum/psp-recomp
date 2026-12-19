@@ -5,7 +5,9 @@
 #endif
 
 #include "checkpoint.h"
+#include "platform.h"
 #include "recomp.h"
+#include "texrep.h"
 
 #include "../../third_party/ppsspp_savedata/SHA1.h"
 
@@ -13,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CKPT_MAX_PRESENTS 64
 #define CKPT_MAX_MODULES 256
@@ -20,6 +23,10 @@
 #define CKPT_FB_W 480
 #define CKPT_FB_H 272
 #define CKPT_COLOR_BITS_BYTES (16777216u / 8u) /* 2 MiB 24-bit RGB bitset */
+/* Magenta probe grid (texture-replacement probe packs paint ff00ff): 16x16-pixel cells. */
+#define CKPT_PROBE_CELL 16
+#define CKPT_PROBE_GW (CKPT_FB_W / CKPT_PROBE_CELL)
+#define CKPT_PROBE_GH ((CKPT_FB_H + CKPT_PROBE_CELL - 1) / CKPT_PROBE_CELL)
 
 typedef struct StateRamSpec {
     uint32_t addr;
@@ -48,6 +55,9 @@ typedef struct CkptFrameEntry {
     uint32_t unique_colors;
     uint32_t selector_new;
     uint32_t selector_load;
+    uint32_t magenta_pixels;
+    int magenta_bbox[4]; /* x0, y0, x1, y1 (exclusive); valid when magenta_pixels > 0 */
+    uint16_t magenta_grid[CKPT_PROBE_GW * CKPT_PROBE_GH];
     int state_ram_valid[CKPT_STATE_RAM_COUNT];
     uint8_t state_ram_bytes[CKPT_STATE_RAM_COUNT][64];
 } CkptFrameEntry;
@@ -233,6 +243,8 @@ static uint64_t s_fail_interpreter_stops;
 static uint64_t s_fail_permissive_fallbacks;
 
 static uint8_t *s_color_bits;
+static uint64_t s_wall_start;
+static clock_t s_cpu_start;
 
 static void parse_presents_csv(const char *csv) {
     s_target_count = 0;
@@ -257,6 +269,8 @@ static void parse_presents_csv(const char *csv) {
 void sr_checkpoint_init(void) {
     if (s_initialized) return;
     s_initialized = 1;
+    s_wall_start = sr_time_now();
+    s_cpu_start = clock();
 
     const char *json_path = getenv("SR_CHECKPOINT_JSON");
     if (json_path && json_path[0]) {
@@ -364,6 +378,8 @@ void sr_checkpoint_on_present(
     uint32_t bright = 0;
     uint32_t sel_new = 0;
     uint32_t sel_load = 0;
+    uint32_t magenta = 0;
+    int mx0 = CKPT_FB_W, my0 = CKPT_FB_H, mx1 = 0, my1 = 0;
 
     SHAInit(&sha1_ctx);
     SHAUpdate(&sha1_ctx, (const BYTE *)ppm_header, (int)(sizeof(ppm_header) - 1u));
@@ -409,6 +425,22 @@ void sr_checkpoint_on_present(
             if (b > max_c) max_c = b;
             if (max_c > 8u) nonblack++;
 
+            /* Magenta-dominant (survives white modulation and mild blending). */
+            {
+                uint32_t rb_min = r < b ? r : b;
+                uint32_t rb_diff = r > b ? r - b : b - r;
+                if (rb_min >= 128u && g * 4u <= rb_min && rb_diff <= 64u) {
+                    magenta++;
+                    if (x < mx0) mx0 = x;
+                    if (y < my0) my0 = y;
+                    if (x + 1 > mx1) mx1 = x + 1;
+                    if (y + 1 > my1) my1 = y + 1;
+                    uint16_t *cell = &entry->magenta_grid[
+                        (y / CKPT_PROBE_CELL) * CKPT_PROBE_GW + x / CKPT_PROBE_CELL];
+                    if (*cell < UINT16_MAX) (*cell)++;
+                }
+            }
+
             uint32_t min_c = r < g ? r : g;
             if (b < min_c) min_c = b;
             if (min_c >= 180u) {
@@ -444,6 +476,13 @@ void sr_checkpoint_on_present(
     entry->unique_colors = unique_colors;
     entry->selector_new = sel_new;
     entry->selector_load = sel_load;
+    entry->magenta_pixels = magenta;
+    if (magenta) {
+        entry->magenta_bbox[0] = mx0;
+        entry->magenta_bbox[1] = my0;
+        entry->magenta_bbox[2] = mx1;
+        entry->magenta_bbox[3] = my1;
+    }
 
     for (size_t i = 0; i < CKPT_STATE_RAM_COUNT; i++) {
         uint32_t addr = s_state_ram_specs[i].addr;
@@ -565,6 +604,35 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
     fprintf(f, "  \"reached_present\": %u,\n", reached_present);
     fprintf(f, "  \"exit_code\": %d,\n", exit_code);
 
+    /* perf: host cost of the run (tools/perf/compare.py) and texture-replacement counters */
+    {
+        uint64_t freq = sr_time_frequency();
+        double wall_ms = freq
+            ? (double)(sr_time_now() - s_wall_start) * 1000.0 / (double)freq : 0.0;
+        double cpu_ms =
+            (double)(clock() - s_cpu_start) * 1000.0 / (double)CLOCKS_PER_SEC;
+        SrTexRepStats ts;
+        sr_texrep_get_stats(&ts);
+        fputs("  \"perf\": {\n", f);
+        fprintf(f, "    \"wall_ms\": %.3f,\n", wall_ms);
+        fprintf(f, "    \"cpu_ms\": %.3f,\n", cpu_ms);
+        fprintf(f, "    \"presents\": %u,\n", reached_present);
+        fprintf(f, "    \"wall_ms_per_present\": %.6f,\n",
+                reached_present ? wall_ms / reached_present : 0.0);
+        fprintf(f, "    \"cpu_ms_per_present\": %.6f,\n",
+                reached_present ? cpu_ms / reached_present : 0.0);
+        fprintf(f, "    \"texrep\": {\"active\": %s, \"lookups\": %llu, "
+                   "\"fast_hits\": %llu, \"revalidated\": %llu, "
+                   "\"full_hashes\": %llu, \"replacements\": %llu, "
+                   "\"dumped\": %llu, \"vram_skipped\": %llu}\n",
+                g_sr_texrep_active ? "true" : "false",
+                (unsigned long long)ts.lookups, (unsigned long long)ts.fast_hits,
+                (unsigned long long)ts.revalidated, (unsigned long long)ts.full_hashes,
+                (unsigned long long)ts.replacements, (unsigned long long)ts.dumped,
+                (unsigned long long)ts.vram_skipped);
+        fputs("  },\n", f);
+    }
+
     /* checkpoints */
     fputs("  \"checkpoints\": [\n", f);
     for (size_t i = 0; i < s_frame_count; i++) {
@@ -581,6 +649,27 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
         fprintf(f, "      \"unique_colors\": %u,\n", e->unique_colors);
         fprintf(f, "      \"selector_new\": %u,\n", e->selector_new);
         fprintf(f, "      \"selector_load\": %u,\n", e->selector_load);
+        fprintf(f, "      \"magenta_pixels\": %u,\n", e->magenta_pixels);
+        if (e->magenta_pixels) {
+            fprintf(f, "      \"magenta_bbox\": [%d, %d, %d, %d],\n",
+                    e->magenta_bbox[0], e->magenta_bbox[1],
+                    e->magenta_bbox[2], e->magenta_bbox[3]);
+        } else {
+            fputs("      \"magenta_bbox\": null,\n", f);
+        }
+        fprintf(f, "      \"magenta_grid_cell\": %d,\n", CKPT_PROBE_CELL);
+        fputs("      \"magenta_grid\": [", f);
+        {
+            int first = 1;
+            for (int gi = 0; gi < CKPT_PROBE_GW * CKPT_PROBE_GH; gi++) {
+                if (!e->magenta_grid[gi]) continue;
+                fprintf(f, "%s[%d, %d, %u]", first ? "" : ", ",
+                        gi % CKPT_PROBE_GW, gi / CKPT_PROBE_GW,
+                        (unsigned)e->magenta_grid[gi]);
+                first = 0;
+            }
+        }
+        fputs("],\n", f);
         fputs("      \"state_ram\": {\n", f);
         int wrote_ram = 0;
         for (size_t j = 0; j < CKPT_STATE_RAM_COUNT; j++) {

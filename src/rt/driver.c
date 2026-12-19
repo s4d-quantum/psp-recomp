@@ -20,6 +20,7 @@
 #endif
 #include "graphics_config.h"
 #include "checkpoint.h"
+#include "texrep.h"
 #include "graphics_settings.h"
 #include "input_config.h"
 #include "input_settings.h"
@@ -266,6 +267,9 @@ static void set_environment(const char *name, const char *value) {
  *   --data-dir <folder>  settings, saves and logs (sets SR_DATA_DIR)
  *   --log <file>         log file (default <data-dir>/logs/<exe>.log; SR_LOG=0 turns it off)
  *   --fullscreen         start full screen (sets SR_FULLSCREEN=1)
+ *   --texdump <dir>      dump each unique texture once as PNG + index.tsv (SR_TEXDUMP_DIR)
+ *   --texpack <dir>      hash-keyed texture replacement pack (SR_TEXPACK_DIR)
+ *   --texrep-allow-vram  also key/replace VRAM-sourced textures (SR_TEXREP_ALLOW_VRAM=1)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
     int argc, char **argv, const char **log_path,
@@ -282,7 +286,9 @@ static int take_player_options(
                           strcmp(name, "--checkpoints") == 0 ||
                           strcmp(name, "--checkpoint-json") == 0 ||
                           strcmp(name, "--warp") == 0 ||
-                          strcmp(name, "--seed") == 0;
+                          strcmp(name, "--seed") == 0 ||
+                          strcmp(name, "--texdump") == 0 ||
+                          strcmp(name, "--texpack") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -328,7 +334,15 @@ static int take_player_options(
                 set_environment("SR_WARP_STAGE", value);
             } else if (strcmp(name, "--seed") == 0) {
                 set_environment("SR_SEED", value);
+            } else if (strcmp(name, "--texdump") == 0) {
+                set_environment("SR_TEXDUMP_DIR", value);
+            } else if (strcmp(name, "--texpack") == 0) {
+                set_environment("SR_TEXPACK_DIR", value);
             }
+            continue;
+        }
+        if (strcmp(name, "--texrep-allow-vram") == 0) {
+            set_environment("SR_TEXREP_ALLOW_VRAM", "1");
             continue;
         }
         if (strcmp(name, "--fullscreen") == 0) {
@@ -398,6 +412,7 @@ int main(int argc, char **argv) {
     argc = take_player_options(argc, argv, &log_path, &headless, &renderer);
     if (argc < 0) return 2;
     sr_checkpoint_init();
+    sr_texrep_init();
     if (headless && strcmp(renderer, "vk") != 0 && !getenv("SDL_VIDEODRIVER")) {
         set_environment("SDL_VIDEODRIVER", "dummy");
     }
@@ -654,6 +669,7 @@ have_image:;
         fn(&s);
     }
     sr_trace_close();
+    sr_texrep_flush_index();
     sr_checkpoint_write(0, 0);
     fprintf(stderr, "done (hit_hle=%d)\n", sr_hit_hle);
     return 0;

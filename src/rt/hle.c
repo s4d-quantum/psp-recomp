@@ -28,6 +28,7 @@
 #include "perf_stats.h"
 #include "pgf.h"
 #include "sas_reverb.h"
+#include "texrep.h"
 #include "settings_path.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
 #include "platform.h"
@@ -428,6 +429,7 @@ static uint32_t h_DmacMemcpy(CpuState *s) {
             MEM_W8(dst + i, MEM_R8(src + i));
     }
     sr_gpu_vram_dirty(dst, n);   /* DMA into a GPU-cached framebuffer must invalidate it */
+    sr_texrep_invalidate_range(dst, n);
     return 0;
 }
 /* sceLibFont. The PSP firmware fonts (flash0 font PGFs) are not on the game ISO, so we load the
@@ -4125,6 +4127,7 @@ static void runtime_exit_cleanly(int code) {
         code = 2;
     if (!sr_interp_reports_write() && code == 0)
         code = 2;
+    sr_texrep_flush_index();
     sr_checkpoint_write(s_present_count, code);
     mpeg_runtime_shutdown();
     sr_audio_shutdown();
@@ -5479,6 +5482,7 @@ void sr_syscall_lib(CpuState *s, const char *library, uint32_t nid) {
         /* Under the fiber scheduler, longjmp across fibers is invalid; stop the process cleanly
          * after flushing the trace. The plain driver (no scheduler) keeps the longjmp boundary. */
         if (sr_sched_on) {
+            sr_texrep_flush_index();
             sr_checkpoint_write(s_present_count, 7);
             sr_trace_close();
             fflush(stderr);

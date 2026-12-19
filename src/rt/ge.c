@@ -25,6 +25,7 @@
 #include "ge_tnl.h"
 #include "perf_stats.h"
 #include "platform.h"
+#include "texrep.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -907,6 +908,24 @@ static uint32_t dxt_sample(uint32_t address, uint32_t stride, uint32_t format,
     return ge_texture_dxt_decode(bytes, format, u, v);
 }
 
+/* Replacement bound for the primitive being rasterised (set in texel_cache_begin). */
+static const SrTexRepImage *s_texrep_img;
+
+/* Texel (u, v) of a width x height level, read from the replacement image at the centre of
+ * the corresponding scaled block. UVs stay normalised, so any integer multiple works. */
+static void sample_texrep(const SrTexRepImage *img, uint32_t u, uint32_t v,
+                          int width, int height, int *r, int *g, int *b, int *a) {
+    uint32_t x = (uint32_t)(((uint64_t)u * 2u + 1u) * img->width / (2u * (uint32_t)width));
+    uint32_t y = (uint32_t)(((uint64_t)v * 2u + 1u) * img->height / (2u * (uint32_t)height));
+    if (x >= img->width) x = img->width - 1u;
+    if (y >= img->height) y = img->height - 1u;
+    uint32_t c = img->rgba[(size_t)y * img->width + x];
+    *r = (int)(c & 0xffu);
+    *g = (int)((c >> 8) & 0xffu);
+    *b = (int)((c >> 16) & 0xffu);
+    *a = (int)(c >> 24);
+}
+
 static void sample_tex_level(int level, int tu, int tv,
                              int *r, int *g, int *b, int *a) {
     g_tex_samples++;
@@ -918,6 +937,12 @@ static void sample_tex_level(int level, int tu, int tv,
         tv = tex_coord(tv, height, (ge.tex_wrap >> 8) & 1);
     }
     uint32_t u = (uint32_t)tu, v = (uint32_t)tv;
+    if (s_texrep_img && s_texrep_img->rgba && width > 0 && height > 0) {
+        sample_texrep(s_texrep_img, u, v, width, height, r, g, b, a);
+        if (*r | *g | *b) g_tex_nonzero++;
+        if (s_stat_on > 0 && *a == 0) s_stat.texa0++;
+        return;
+    }
     switch (ge.tex_fmt) {
         case 0: case 1: case 2:
             unpack_color(MEM_R16(address + texel_offset(
@@ -973,6 +998,8 @@ static GeTexelCacheEntry s_texel_cache[TEXEL_CACHE_SIZE];
 static uint32_t s_texel_cache_generation = 1;
 
 static void texel_cache_begin(void) {
+    s_texrep_img = g_sr_texrep_active
+        ? sr_texrep_resolve(&ge, sr_present_count()) : NULL;
     s_texel_cache_generation++;
     if (!s_texel_cache_generation) {
         memset(s_texel_cache, 0, sizeof(s_texel_cache));
@@ -5345,6 +5372,9 @@ static void ge_block_transfer(uint32_t startdata) {
     uint32_t w = (ge.xf_size & 0x3FFu) + 1, h = ((ge.xf_size >> 10) & 0x3FFu) + 1;
     uint32_t bpp = (startdata & 1) ? 4 : 2;
     if (!srcStride || !dstStride) return;
+    sr_texrep_invalidate_range(
+        dstBase + (dstY * dstStride + dstX) * bpp,
+        ((h - 1) * dstStride + w) * bpp);
     if (s_backend && s_backend->xfer) {
         SrPerfCategory previous = sr_perf_switch(SR_PERF_SYNC);
         int transferred = s_backend->xfer(startdata);
@@ -5375,6 +5405,7 @@ void ge_list_begin(uint32_t list_addr) {
     if (s_list_snap < 0) s_list_snap = (getenv("SR_FBDUMP") || getenv("SR_GEDUMP")) ? 1 : 0;
     extern unsigned long g_tex_nonzero;
     s_list_addr = list_addr;
+    sr_texrep_on_texflush();   /* replacement keys are re-validated once per list */
     g_list_writes = 0; g_list_nonblack = 0; g_list_clearpx = 0;
     s_list_start_nz = g_tex_nonzero;
     s_list_sig = 0; s_list_prims = 0;
@@ -5652,6 +5683,7 @@ void ge_execute_op(uint32_t op, uint32_t pc) {
             case GE_TEXLEVEL: ge.tex_level=data; break;
             case GE_TEXLODSLOPE: break;
             case GE_TEXFLUSH:
+                sr_texrep_on_texflush();
                 if (s_backend && s_backend->flush) {
                     SrPerfCategory previous =
                         sr_perf_switch(SR_PERF_SYNC);

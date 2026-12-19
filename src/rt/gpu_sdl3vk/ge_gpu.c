@@ -48,6 +48,7 @@
 #include "../perf_stats.h"
 #include "../platform.h"
 #include "../texture_scaler.h"
+#include "../texrep.h"
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "../recomp.h"
@@ -2388,6 +2389,96 @@ fail:
     return VK_NULL_HANDLE;
 }
 
+/* ---- hash-keyed texture replacement (texrep) ------------------------------------------- */
+
+/* Set by tex_get when the bound image is a replacement: build_state then samples it with
+ * normalised UVs (the PSP-exact sampler addresses texels at the native size). */
+static int s_texrep_bound;
+
+/* Replacement images can exceed the shared staging buffer, so they use a one-shot buffer. */
+static int tex_upload_replacement(VkImage img, const uint32_t *px, uint32_t w, uint32_t h) {
+    VkDeviceSize bytes = (VkDeviceSize)w * h * 4u;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *map = NULL;
+    if (!make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buf, &mem, &map)) return 0;
+    memcpy(map, px, (size_t)bytes);
+    int ok = 0;
+    if (cmd_begin()) {
+        VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, &lay,
+                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy bic = {0};
+        bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bic.imageSubresource.layerCount = 1;
+        bic.imageExtent.width = w;
+        bic.imageExtent.height = h;
+        bic.imageExtent.depth = 1;
+        vkCmdCopyBufferToImage(
+            s_cmd, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        to_layout(s_cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, &lay,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        ok = cmd_submit_wait();
+    }
+    vkDestroyBuffer(s_dev, buf, NULL);
+    vkFreeMemory(s_dev, mem, NULL);
+    if (ok) s_host_upload_bytes += (uint64_t)bytes;
+    return ok;
+}
+
+static VkDescriptorSet tex_get_replacement(
+    const SrTexRepImage *rep, int linear, int clamp_u, int clamp_v) {
+    if (!rep->rgba || !rep->width || !rep->height ||
+        rep->width > 8192u || rep->height > 8192u)
+        return VK_NULL_HANDLE;
+    TexKey key;
+    memset(&key, 0, sizeof(key));
+    key.addr = 0xFFFFFFFFu;          /* never a guest address: replacement-only entries */
+    key.format = 0x7E000000u;
+    key.width = rep->width;
+    key.height = rep->height;
+    key.linear = (uint32_t)linear;
+    key.clamp_u = (uint32_t)clamp_u;
+    key.clamp_v = (uint32_t)clamp_v;
+    key.palette_hash = 0x5445585245500000ull ^ (uint64_t)rep->id;
+    for (int i = 0; i < s_tex_n; i++) {
+        TexEnt *e = &s_tex[i];
+        if (memcmp(&e->key, &key, sizeof(key)) != 0) continue;
+        e->lru = s_texlru++;
+        e->pending = 1;
+        s_texture_cache_hits++;
+        return e->set;
+    }
+    if (s_tex_n >= MAX_TEX) {
+        if (!submit_pending()) return VK_NULL_HANDLE;
+        tex_evict_lru();
+    }
+    TexEnt *e = &s_tex[s_tex_n];
+    memset(e, 0, sizeof(*e));
+    e->key = key;
+    e->hash = rep->id;
+    e->w = (int)rep->width;
+    e->h = (int)rep->height;
+    if (!tex_create(e->w, e->h, linear, clamp_u, clamp_v,
+                    &e->img, &e->mem, &e->view, &e->smp)) {
+        return VK_NULL_HANDLE;
+    }
+    if (!tex_upload_replacement(e->img, rep->rgba, rep->width, rep->height)) {
+        tex_release(&e->img, &e->mem, &e->view, &e->smp);
+        return VK_NULL_HANDLE;
+    }
+    e->set = make_descriptor(e->view, e->smp, s_dpool_tex);
+    if (!e->set) {
+        tex_release(&e->img, &e->mem, &e->view, &e->smp);
+        return VK_NULL_HANDLE;
+    }
+    e->pending = 1;
+    e->lru = s_texlru++;
+    s_cnt_texup++;
+    s_tex_n++;
+    return e->set;
+}
+
 static VkDescriptorSet tex_get_impl(void) {
     int w = s_ge->tex_w, h = s_ge->tex_h;
     if (w <= 0 || h <= 0 || w > 512 || h > 512) {
@@ -2396,6 +2487,17 @@ static VkDescriptorSet tex_get_impl(void) {
     }
     int linear  = (s_ge->tex_filter & 1) || ((s_ge->tex_filter >> 8) & 1);
     int clamp_u = s_ge->tex_wrap & 1, clamp_v = (s_ge->tex_wrap >> 8) & 1;
+    s_texrep_bound = 0;
+    if (g_sr_texrep_active) {
+        const SrTexRepImage *rep = sr_texrep_resolve(s_ge, sr_present_count());
+        if (rep) {
+            VkDescriptorSet set = tex_get_replacement(rep, linear, clamp_u, clamp_v);
+            if (set) {
+                s_texrep_bound = 1;
+                return set;
+            }
+        }
+    }
     TexKey key;
     memset(&key, 0, sizeof(key));
     key.addr = s_ge->tex_addr;
@@ -2617,6 +2719,7 @@ static int build_state(int persp, int sprite, Batch *b) {
      * RAM-texture cache, or white for untextured */
     b->dset = s_white_set;
     b->pset = s_white_set;
+    s_texrep_bound = 0;
     if (textured) {
         Target *src = NULL;
         if ((g->tex_addr & 0x0F000000u) == 0x04000000u) {
@@ -2688,6 +2791,7 @@ static int build_state(int persp, int sprite, Batch *b) {
             b->dset = tex_get();
         }
         if (!b->dset) return 0;
+        if (s_texrep_bound) flags &= ~(uint32_t)GE_VK_SHADER_PSP_SAMPLER;
     }
     b->pc.config[0] =
         (int32_t)((g->tex_func & 7u) | (flags << 8));
