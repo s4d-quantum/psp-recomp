@@ -12,6 +12,9 @@
  * take_player_options).
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -32,6 +35,10 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include "macos_app.h"
+#elif defined(__linux__)
+#include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
 #endif
 
 #ifndef SR_GAME_TITLE
@@ -72,6 +79,64 @@ static LONG WINAPI sr_crash_filter(EXCEPTION_POINTERS *ep) {
     sr_log_flush();
     return EXCEPTION_CONTINUE_SEARCH;   /* still crash (after reporting) */
 }
+#elif defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SR_HAVE_ASAN 1
+#endif
+#endif
+#ifndef SR_HAVE_ASAN
+static void sr_write_str(const char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    (void)!write(STDERR_FILENO, s, n);
+}
+
+static void sr_write_hex(uintptr_t v) {
+    static const char digits[] = "0123456789abcdef";
+    char buf[2 + sizeof(uintptr_t) * 2 + 1];
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = (int)(sizeof(uintptr_t) * 2) - 1; i >= 0; i--) {
+        buf[2 + i] = digits[v & 0xfu];
+        v >>= 4;
+    }
+    buf[2 + sizeof(uintptr_t) * 2] = '\0';
+    sr_write_str(buf);
+}
+
+static void sr_crash_sigaction(int sig, siginfo_t *info, void *ctx) {
+    const uint8_t *fa = info ? (const uint8_t *)info->si_addr : NULL;
+    uintptr_t pc = 0;
+#if defined(__x86_64__)
+    if (ctx) {
+        const ucontext_t *uc = (const ucontext_t *)ctx;
+        pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+    }
+#elif defined(__aarch64__)
+    if (ctx) {
+        const ucontext_t *uc = (const ucontext_t *)ctx;
+        pc = (uintptr_t)uc->uc_mcontext.pc;
+    }
+#else
+    (void)ctx;
+#endif
+    sr_write_str("HOST CRASH: signal ");
+    sr_write_hex((uintptr_t)sig);
+    sr_write_str(" at host ");
+    sr_write_hex(pc);
+    sr_write_str("\n  fault addr ");
+    sr_write_hex((uintptr_t)fa);
+    if (g_mem && fa >= g_mem - 0x04000000 && fa < g_mem + 0x04000000) {
+        sr_write_str(" (guest ");
+        sr_write_hex((uintptr_t)((uint32_t)(fa - g_mem) + 0x08000000u));
+        sr_write_str(")");
+    }
+    sr_write_str("\n");
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#endif
 #endif
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -272,6 +337,17 @@ int main(int argc, char **argv) {
     SetUnhandledExceptionFilter(sr_crash_filter);
 #elif defined(__APPLE__)
     sr_macos_prepare_runtime();
+#elif defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(SR_HAVE_ASAN)
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = sr_crash_sigaction;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGSEGV, &sa, NULL);
+        sigaction(SIGBUS, &sa, NULL);
+        sigaction(SIGILL, &sa, NULL);
+        sigaction(SIGFPE, &sa, NULL);
+    }
 #endif
 
     argc = take_player_options(argc, argv, &log_path);

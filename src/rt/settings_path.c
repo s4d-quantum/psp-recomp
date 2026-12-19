@@ -401,13 +401,17 @@ int sr_settings_path(
         /* The player's data folder (--data-dir) holds the settings files. */
         return sr_data_path(filename, path, path_size, error, error_size);
     } else {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
         if (!sr_data_path(
                 filename, path, path_size, error, error_size)) {
             return 0;
         }
+#ifdef __APPLE__
         return migrate_legacy_setting(
             filename, path, error, error_size);
+#else
+        return 1;
+#endif
 #else
         if (!executable_directory(
                 directory, sizeof(directory), error, error_size)) {
