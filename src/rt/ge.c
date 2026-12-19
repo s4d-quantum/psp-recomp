@@ -912,9 +912,21 @@ static uint32_t dxt_sample(uint32_t address, uint32_t stride, uint32_t format,
 static const SrTexRepImage *s_texrep_img;
 
 /* Texel (u, v) of a width x height level, read from the replacement image at the centre of
- * the corresponding scaled block. UVs stay normalised, so any integer multiple works. */
+ * the corresponding scaled block. UVs stay normalised, so any integer multiple works. The image
+ * covers the key's texel rectangle (the sampled reach, P1.2-T9), which may be smaller than the
+ * declared texture: scale the level size by the same fraction. */
 static void sample_texrep(const SrTexRepImage *img, uint32_t u, uint32_t v,
                           int width, int height, int *r, int *g, int *b, int *a) {
+    if (img->key_width && ge.tex_w > 0 && img->key_width != (uint32_t)ge.tex_w) {
+        width = (int)(((uint64_t)width * img->key_width + (uint32_t)ge.tex_w - 1u) /
+                      (uint32_t)ge.tex_w);
+        if (width < 1) width = 1;
+    }
+    if (img->key_height && ge.tex_h > 0 && img->key_height != (uint32_t)ge.tex_h) {
+        height = (int)(((uint64_t)height * img->key_height + (uint32_t)ge.tex_h - 1u) /
+                       (uint32_t)ge.tex_h);
+        if (height < 1) height = 1;
+    }
     uint32_t x = (uint32_t)(((uint64_t)u * 2u + 1u) * img->width / (2u * (uint32_t)width));
     uint32_t y = (uint32_t)(((uint64_t)v * 2u + 1u) * img->height / (2u * (uint32_t)height));
     if (x >= img->width) x = img->width - 1u;
@@ -4569,6 +4581,8 @@ static void draw_bezier(uint32_t op) {
     int count = points_u * points_v;
     VFmt vf;
     decode_vtype(ge.vtype, &vf);
+    if (g_sr_texrep_active && ge.tex_enable && !ge.clear)
+        sr_texrep_note_reach(&ge, (uint32_t)ge.tex_w, (uint32_t)ge.tex_h); /* patches: full */
     int index_format = (int)((ge.vtype >> 11) & 3u);
     uint32_t vbase = ge.vaddr;
     uint32_t ibase = ge.iaddr;
@@ -4650,6 +4664,8 @@ static void draw_spline(uint32_t op) {
     int count = points_u * points_v;
     VFmt vf;
     decode_vtype(ge.vtype, &vf);
+    if (g_sr_texrep_active && ge.tex_enable && !ge.clear)
+        sr_texrep_note_reach(&ge, (uint32_t)ge.tex_w, (uint32_t)ge.tex_h); /* patches: full */
     int index_format = (int)((ge.vtype >> 11) & 3u);
     uint32_t vbase = ge.vaddr;
     uint32_t ibase = ge.iaddr;
@@ -4773,6 +4789,48 @@ static void record_primitive_work(uint32_t op) {
     }
 }
 
+/* P1.2-T9: tell texrep which top-left texel rectangle this primitive can sample, so texture
+ * keys skip the spare texels of power-of-two textures declared larger than their image.
+ * Through-mode UVs are texel coordinates; transform-mode UV mapping (mode 0) is
+ * (uv * scale + offset) * size. Texgen/envmap modes, missing texcoords, or any coordinate
+ * outside [0, size] (wrapping) count as the full texture. Runs before the backends split, so
+ * the software and GPU paths see identical reach (and identical keys). */
+static void texrep_note_prim_reach(
+    uint32_t vbase, uint32_t ibase, int idxfmt, const VFmt *vf, int count,
+    const Vtx *through_cache) {
+    if (!g_sr_texrep_active || !ge.tex_enable || ge.clear || count <= 0) return;
+    if (ge.tex_w <= 0 || ge.tex_h <= 0 || ge.tex_w > 512 || ge.tex_h > 512) return;
+    uint32_t w = (uint32_t)ge.tex_w, h = (uint32_t)ge.tex_h;
+    if (vf->tc_off < 0 || (!vf->through && (ge.tex_map_mode & 3u) != 0u)) {
+        sr_texrep_note_reach(&ge, w, h);
+        return;
+    }
+    if (sr_texrep_reach_is_full(&ge)) return;
+    float umin = 0.0f, umax = 0.0f, vmin = 0.0f, vmax = 0.0f;
+    for (int i = 0; i < count; i++) {
+        float u, tv;
+        if (through_cache) { /* already decoded: same read_tc values */
+            u = through_cache[i].u;
+            tv = through_cache[i].v;
+        } else {
+            read_tc(prim_vtx_addr(vbase, ibase, idxfmt, i, vf->stride), vf, &u, &tv);
+        }
+        if (!vf->through) {
+            u = (u * ge.tex_scale_u + ge.tex_off_u) * (float)w;
+            tv = (tv * ge.tex_scale_v + ge.tex_off_v) * (float)h;
+        }
+        if (i == 0 || u < umin) umin = u;
+        if (i == 0 || u > umax) umax = u;
+        if (i == 0 || tv < vmin) vmin = tv;
+        if (i == 0 || tv > vmax) vmax = tv;
+    }
+    const float tol = 1.0f / 64.0f; /* float UV noise around exact texel edges */
+    uint32_t ru = w, rv = h;
+    if (umin >= -tol && umax <= (float)w + tol) ru = (uint32_t)ceilf(umax - tol);
+    if (vmin >= -tol && vmax <= (float)h + tol) rv = (uint32_t)ceilf(vmax - tol);
+    sr_texrep_note_reach(&ge, ru, rv);
+}
+
 static void draw_prim(uint32_t op) {
     int type = (op >> 16) & 7;
     int count = op & 0xFFFF;
@@ -4801,6 +4859,7 @@ static void draw_prim(uint32_t op) {
                 type, count, ge.vtype, vf.through, idxfmt, ge.tex_enable, ge.tex_fmt, ge.fbp, ge.vaddr, ge.iaddr, nthrough, ntransform);
     }
     uint32_t vbase = ge.vaddr, ibase = ge.iaddr;
+    if (!vf.through) texrep_note_prim_reach(vbase, ibase, idxfmt, &vf, count, NULL);
     /* Advance vertex/index pointer (PPSSPP GPUCommon::AdvanceVerts). */
     if (idxfmt) ge.iaddr += (uint32_t)(count << (idxfmt - 1));
     else        ge.vaddr += (uint32_t)(count * vf.stride);
@@ -4812,6 +4871,7 @@ static void draw_prim(uint32_t op) {
         const Vtx *cached = cache_through_vertices(
             vbase, ibase, idxfmt, &vf, count);
         sr_perf_switch(decode_previous);
+        texrep_note_prim_reach(vbase, ibase, idxfmt, &vf, count, cached);
         if (type == 0) {           /* points */
             for (int i = 0; i < count; i++) {
                 Vtx a;

@@ -525,6 +525,196 @@ static void test_priority_and_manifest(const char *root) {
     sr_texrep_reset_for_test();
 }
 
+
+/* ---- P1.2-T9: sampled-reach (UV-bounded) keys -------------------------- */
+
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/* XXH3(le32 w, h, fmt, swizzle || bytes): the bounded-key formula offline tools reproduce. */
+static uint64_t expected_tex_hash(uint32_t w, uint32_t h, uint32_t fmt, uint32_t swz,
+                                  const uint8_t *bytes, size_t n) {
+    uint8_t *buf = (uint8_t *)malloc(16u + n);
+    if (!buf) return 0;
+    put_le32(buf + 0, w);
+    put_le32(buf + 4, h);
+    put_le32(buf + 8, fmt);
+    put_le32(buf + 12, swz);
+    memcpy(buf + 16, bytes, n);
+    uint64_t hsh = sr_texrep_xxh3_64(buf, 16u + n);
+    free(buf);
+    return hsh;
+}
+
+static void test_reach_keys(const char *root) {
+    SrTexRepKey full0, a, b;
+    sr_texrep_reset_for_test();
+
+    /* No --texdump/--texpack: reach notes are ignored. */
+    bind_rgba_texture(64, 64, 64);
+    fill_texture(64, 64, 64, 0x5151u);
+    sr_texrep_note_reach(&s_ge, 30, 20);
+    CHECK(sr_texrep_compute_key(&s_ge, &a));
+    CHECK(a.width == 64 && a.height == 64);
+
+    char dump[1024];
+    join(dump, sizeof(dump), root, "dump_reach_keys");
+    CHECK(sr_texrep_configure_for_test(dump, NULL, 0));
+    CHECK(sr_texrep_compute_key(&s_ge, &full0)); /* no reach recorded yet: full size */
+    CHECK(full0.width == 64 && full0.height == 64);
+    CHECK(full0.src_width == 64 && full0.src_height == 64);
+
+    /* 30x20 is rounded up to whole 16-byte x 8-row blocks: 32bpp -> 4 texels, so 32x24. */
+    uint32_t gen0 = sr_texrep_reach_generation();
+    sr_texrep_note_reach(&s_ge, 30, 20);
+    CHECK(sr_texrep_reach_generation() != gen0);
+    CHECK(!sr_texrep_reach_is_full(&s_ge));
+    CHECK(sr_texrep_compute_key(&s_ge, &a));
+    CHECK(a.width == 32 && a.height == 24);
+    CHECK(a.src_width == 64 && a.src_height == 64);
+    char kstr[96];
+    CHECK(sr_texrep_format_key(&a, kstr, sizeof(kstr)));
+    CHECK(strstr(kstr, "_8888_32x24") != NULL);
+
+    /* Texels outside the reach (the spare rows/columns of the texture) do not matter... */
+    uint32_t *px = (uint32_t *)guest(TEX_ADDR);
+    px[40 * 64 + 5] ^= 0xFFu;  /* row 40 */
+    px[3 * 64 + 50] ^= 0xFFu;  /* column 50 */
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(b.tex_hash == a.tex_hash);
+    SrTexRepKey full1;
+    CHECK(sr_texrep_compute_full_key(&s_ge, &full1));
+    CHECK(full1.tex_hash != full0.tex_hash); /* ...but they did for the full-size key */
+    CHECK(full1.width == 64 && full1.height == 64);
+    /* ...and texels inside do. */
+    px[23 * 64 + 31] ^= 1u;
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(b.tex_hash != a.tex_hash);
+    px[23 * 64 + 31] ^= 1u;
+
+    /* Smaller draws never shrink the reach; larger ones grow it. */
+    gen0 = sr_texrep_reach_generation();
+    sr_texrep_note_reach(&s_ge, 8, 8);
+    CHECK(sr_texrep_reach_generation() == gen0);
+    SrTexRepStats st0, st1;
+    sr_texrep_get_stats(&st0);
+    sr_texrep_note_reach(&s_ge, 33, 8);
+    sr_texrep_get_stats(&st1);
+    CHECK(st1.reach_growths == st0.reach_growths + 1);
+    CHECK(sr_texrep_reach_generation() != gen0);
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(b.width == 36 && b.height == 24);
+
+    /* Reaching the declared size gives back exactly the pre-T9 key. */
+    sr_texrep_note_reach(&s_ge, 64, 64);
+    CHECK(sr_texrep_reach_is_full(&s_ge));
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(memcmp(&b, &full1, sizeof(b)) == 0);
+
+    /* Reach is per texture identity: another buffer width is a fresh entry. A first note that
+     * already covers the texture is not a reach change. */
+    bind_rgba_texture(64, 64, 128);
+    gen0 = sr_texrep_reach_generation();
+    sr_texrep_note_reach(&s_ge, 64, 64);
+    CHECK(sr_texrep_reach_generation() == gen0);
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(sr_texrep_compute_full_key(&s_ge, &full1));
+    CHECK(memcmp(&b, &full1, sizeof(b)) == 0);
+
+    /* Bounded keys follow the real layout: rows are tex_bufw apart, even when the declared
+     * width is larger (pre-T9 keys widened the pitch to the declared width). 48 px wide image,
+     * bufw 48, in a 64x64 texture, sampled over 48x16: the hash covers 48*16 contiguous texels. */
+    bind_rgba_texture(64, 64, 48);
+    for (uint32_t i = 0; i < 64u * 48u; i++) px[i] = 0xA5000000u ^ (i * 2246822519u);
+    sr_texrep_note_reach(&s_ge, 48, 16);
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(b.width == 48 && b.height == 16);
+    CHECK(b.tex_hash == expected_tex_hash(48, 16, 3, 0, guest(TEX_ADDR), 48u * 16u * 4u));
+
+    /* Swizzled T8 card-art shape: 112x72 image, bufw 112, in a 128x128 texture, drawn with
+     * UVs up to 112x72. Whole block rows (7 x 128 B = one row pitch) make the hashed bytes the
+     * image's 112*72 bytes, in the order they are stored. */
+    memset(&s_ge, 0, sizeof(s_ge));
+    s_ge.tex_enable = 1;
+    s_ge.tex_addr = CLUT_TEX_ADDR;
+    s_ge.tex_fmt = 5;
+    s_ge.tex_w = 128;
+    s_ge.tex_h = 128;
+    s_ge.tex_bufw = 112;
+    s_ge.tex_swizzle = 1;
+    s_ge.clut_fmt = 3u | (0xFFu << 8);
+    for (uint32_t i = 0; i < 128u * 128u; i++) guest(CLUT_TEX_ADDR)[i] = (uint8_t)(i * 31u + 7u);
+    sr_texrep_note_reach(&s_ge, 112, 72);
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(b.width == 112 && b.height == 72 && b.swizzle == 1);
+    CHECK(b.tex_hash == expected_tex_hash(112, 72, 5, 1, guest(CLUT_TEX_ADDR), 112u * 72u));
+    /* A swizzled reach ending inside a block row is rounded to the block (8 rows, 16 px). */
+    s_ge.tex_bufw = 128;
+    sr_texrep_note_reach(&s_ge, 100, 65);
+    CHECK(sr_texrep_compute_key(&s_ge, &b));
+    CHECK(b.width == 112 && b.height == 72);
+
+    sr_texrep_reset_for_test();
+}
+
+static void test_reach_pack_and_dump(const char *root) {
+    char pack[1024], dump[1024], path[1200], kstr[96];
+    join(pack, sizeof(pack), root, "pack_reach");
+    join(dump, sizeof(dump), root, "dump_reach");
+    CHECK(test_mkdir(pack) == 0);
+
+    /* Learn the bounded and full keys of a 64x64 texture sampled over 32x24. */
+    CHECK(sr_texrep_configure_for_test(dump, NULL, 0));
+    bind_rgba_texture(64, 64, 64);
+    fill_texture(64, 64, 64, 0x7777u);
+    SrTexRepKey bounded, full;
+    CHECK(sr_texrep_compute_full_key(&s_ge, &full));
+    sr_texrep_note_reach(&s_ge, 32, 24);
+    CHECK(sr_texrep_compute_key(&s_ge, &bounded));
+    CHECK(bounded.width == 32 && bounded.height == 24);
+
+    /* Dump mode writes only the sampled rectangle. */
+    s_decode_calls = 0;
+    CHECK(sr_texrep_resolve(&s_ge, 1) == NULL);
+    CHECK(s_decode_calls == 1);
+    CHECK(sr_texrep_format_key(&bounded, kstr, sizeof(kstr)));
+    snprintf(path, sizeof(path), "%s/%s.png", dump, kstr);
+    SrTexRepDecoded dec;
+    CHECK(sr_texrep_load_file(path, 0, 0, &dec));
+    CHECK(dec.width == 32 && dec.height == 24);
+    sr_texrep_decoded_free(&dec);
+    sr_texrep_reset_for_test();
+
+    /* A pack naming the bounded key: the image covers 32x24 texels (2x scale here). */
+    snprintf(path, sizeof(path), "%s/%s.png", pack, kstr);
+    CHECK(write_flat_png(path, 64, 48, 0xFF00FF00u));
+    CHECK(sr_texrep_configure_for_test(NULL, pack, 0));
+    sr_texrep_note_reach(&s_ge, 32, 24);
+    const SrTexRepImage *img = sr_texrep_resolve(&s_ge, 1);
+    CHECK(img != NULL);
+    if (img) CHECK(img->key_width == 32 && img->key_height == 24);
+    sr_texrep_reset_for_test();
+
+    /* A pre-T9 pack naming the full-size key still matches a bounded texture. */
+    CHECK(remove(path) == 0);
+    CHECK(sr_texrep_format_key(&full, kstr, sizeof(kstr)));
+    snprintf(path, sizeof(path), "%s/%s.png", pack, kstr);
+    CHECK(write_flat_png(path, 64, 64, 0xFF0000FFu));
+    CHECK(sr_texrep_configure_for_test(NULL, pack, 0));
+    sr_texrep_note_reach(&s_ge, 32, 24);
+    img = sr_texrep_resolve(&s_ge, 1);
+    CHECK(img != NULL);
+    if (img) CHECK(img->key_width == 64 && img->key_height == 64);
+    SrTexRepStats st;
+    sr_texrep_get_stats(&st);
+    CHECK(st.legacy_hits == 1);
+    sr_texrep_reset_for_test();
+}
+
 int main(void) {
     g_mem = (uint8_t *)calloc(1, TEST_RAM_BYTES);
     if (!g_mem) return 2;
@@ -542,6 +732,8 @@ int main(void) {
     test_dump(root);
     test_bc_and_containers(root);
     test_priority_and_manifest(root);
+    test_reach_keys(root);
+    test_reach_pack_and_dump(root);
 
     free(g_mem);
     if (s_failures) {

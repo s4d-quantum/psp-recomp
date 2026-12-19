@@ -2394,6 +2394,8 @@ fail:
 /* Set by tex_get when the bound image is a replacement: build_state then samples it with
  * normalised UVs (the PSP-exact sampler addresses texels at the native size). */
 static int s_texrep_bound;
+/* Texel rectangle the bound replacement covers (its key's reach-bounded size, P1.2-T9). */
+static uint32_t s_texrep_key_w, s_texrep_key_h;
 
 /* Replacement images can exceed the shared staging buffer, so they use a one-shot buffer. */
 static int tex_upload_replacement(VkImage img, const uint32_t *px, uint32_t w, uint32_t h) {
@@ -2491,9 +2493,16 @@ static VkDescriptorSet tex_get_impl(void) {
     if (g_sr_texrep_active) {
         const SrTexRepImage *rep = sr_texrep_resolve(s_ge, sr_present_count());
         if (rep) {
-            VkDescriptorSet set = tex_get_replacement(rep, linear, clamp_u, clamp_v);
+            uint32_t kw = rep->key_width ? rep->key_width : (uint32_t)w;
+            uint32_t kh = rep->key_height ? rep->key_height : (uint32_t)h;
+            /* A reach-bounded image ends where the draws stop sampling; clamp there instead of
+             * wrapping into the opposite edge. */
+            VkDescriptorSet set = tex_get_replacement(
+                rep, linear, clamp_u || kw < (uint32_t)w, clamp_v || kh < (uint32_t)h);
             if (set) {
                 s_texrep_bound = 1;
+                s_texrep_key_w = kw;
+                s_texrep_key_h = kh;
                 return set;
             }
         }
@@ -2791,7 +2800,12 @@ static int build_state(int persp, int sprite, Batch *b) {
             b->dset = tex_get();
         }
         if (!b->dset) return 0;
-        if (s_texrep_bound) flags &= ~(uint32_t)GE_VK_SHADER_PSP_SAMPLER;
+        if (s_texrep_bound) {
+            flags &= ~(uint32_t)GE_VK_SHADER_PSP_SAMPLER;
+            /* UVs are normalised by the replaced rectangle, not the declared texture size. */
+            b->pc.texture[2] = (s_texrep_key_w & 0xffffu) | (s_texrep_key_h << 16);
+            b->pc.texture[3] = 0;
+        }
     }
     b->pc.config[0] =
         (int32_t)((g->tex_func & 7u) | (flags << 8));
@@ -2820,6 +2834,7 @@ typedef struct {
     int fog_enable; uint32_t fog_color;
     int persp, sprite;
     uint32_t flushgen;
+    uint32_t texrep_reach_gen; /* texture keys change when a sampled reach grows */
 } StateSnap;
 static StateSnap s_snapst;
 static Batch     s_tmpl;
@@ -2859,6 +2874,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->fog_enable = g->fog_enable; o->fog_color = g->fog_color;
     o->persp = persp; o->sprite = sprite;
     o->flushgen = s_flushgen;
+    o->texrep_reach_gen = g_sr_texrep_active ? sr_texrep_reach_generation() : 0u;
 }
 
 static int state_get(int persp, int sprite, Batch *out) {

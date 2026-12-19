@@ -236,6 +236,33 @@ static PackEntry *s_pack_table = NULL;
 static size_t s_pack_cap = 0;
 static size_t s_pack_count = 0;
 
+/* Distinct (fmt, w, h) of pack entries. A texture whose key was bounded by its sampled reach
+ * only computes its full-size (pre-T9) key when the pack holds entries of the declared size. */
+#define TEXREP_PACK_DIMS_MAX 256u
+static uint32_t s_pack_dims[TEXREP_PACK_DIMS_MAX];
+static uint32_t s_pack_dims_count = 0;
+static int s_pack_dims_overflow = 0;
+
+static uint32_t pack_dims_word(uint32_t fmt, uint32_t w, uint32_t h) {
+    return ((fmt & 15u) << 20) | ((w & 0x3FFu) << 10) | (h & 0x3FFu);
+}
+
+static void pack_dims_note(const SrTexRepKey *k) {
+    uint32_t d = pack_dims_word(k->fmt, k->width, k->height);
+    for (uint32_t i = 0; i < s_pack_dims_count; i++)
+        if (s_pack_dims[i] == d) return;
+    if (s_pack_dims_count < TEXREP_PACK_DIMS_MAX) s_pack_dims[s_pack_dims_count++] = d;
+    else s_pack_dims_overflow = 1;
+}
+
+static int pack_has_dims(uint32_t fmt, uint32_t w, uint32_t h) {
+    if (s_pack_dims_overflow) return 1;
+    uint32_t d = pack_dims_word(fmt, w, h);
+    for (uint32_t i = 0; i < s_pack_dims_count; i++)
+        if (s_pack_dims[i] == d) return 1;
+    return 0;
+}
+
 static uint64_t pack_hash_exact(const SrTexRepKey *k) {
     uint64_t h = k->tex_hash ^ k->clut_hash;
     h ^= ((uint64_t)k->fmt << 32) ^ ((uint64_t)k->width << 16) ^ k->height;
@@ -301,6 +328,7 @@ static void pack_insert(const SrTexRepKey *key, int is_clut_alias, int prio, con
     PackEntry *e = &s_pack_table[idx];
     e->used = 1;
     e->key = *key;
+    pack_dims_note(key);
     e->is_clut_alias = is_clut_alias;
     e->priority = prio;
     snprintf(e->path, sizeof(e->path), "%s", path);
@@ -339,6 +367,8 @@ static const SrTexRepImage *pack_load_entry(PackEntry *e, const SrTexRepKey *req
         e->image.id = s_next_image_id++;
         e->image.width = dec.width;
         e->image.height = dec.height;
+        e->image.key_width = e->key.width;
+        e->image.key_height = e->key.height;
         e->image.rgba = dec.rgba;
         e->image.bc_data = dec.bc_data;
         e->image.bc_size = dec.bc_size;
@@ -346,17 +376,20 @@ static const SrTexRepImage *pack_load_entry(PackEntry *e, const SrTexRepKey *req
         e->loaded = 1;
     }
     if (!e->warned_aspect) {
-        uint64_t lhs = (uint64_t)e->image.width * (uint64_t)req_key->height;
-        uint64_t rhs = (uint64_t)e->image.height * (uint64_t)req_key->width;
-        int int_mult = (e->image.width % req_key->width == 0) &&
-                       (e->image.height % req_key->height == 0) &&
-                       (e->image.width / req_key->width == e->image.height / req_key->height);
+        /* The image stands in for the entry's texel rectangle (e->key), which is the request's
+         * reach-bounded size or, for a legacy full-size key, the declared size. */
+        const SrTexRepKey *k = &e->key;
+        uint64_t lhs = (uint64_t)e->image.width * (uint64_t)k->height;
+        uint64_t rhs = (uint64_t)e->image.height * (uint64_t)k->width;
+        int int_mult = (e->image.width % k->width == 0) &&
+                       (e->image.height % k->height == 0) &&
+                       (e->image.width / k->width == e->image.height / k->height);
         if (lhs != rhs || !int_mult) {
             char kstr[80];
-            sr_texrep_format_key(req_key, kstr, sizeof(kstr));
+            sr_texrep_format_key(k, kstr, sizeof(kstr));
             fprintf(stderr,
                     "texrep: warning: %s replacement %ux%u is not an integer multiple of %ux%u\n",
-                    kstr, e->image.width, e->image.height, req_key->width, req_key->height);
+                    kstr, e->image.width, e->image.height, k->width, k->height);
             e->warned_aspect = 1;
         }
     }
@@ -727,6 +760,15 @@ static void dump_note(const SrTexRepKey *key, uint32_t present) {
     char png_path[1024];
     if (!join_path(png_path, sizeof(png_path), s_dump_dir, e->key_str, ".png")) return;
     ge_decode_tex_rgba(s_dump_scratch);
+    /* Keep only the hashed rectangle (the top-left key->width x key->height texels): rows are
+     * compacted in place, which is safe because the destination never passes the source. */
+    uint32_t src_w = key->src_width ? key->src_width : key->width;
+    if (src_w != key->width) {
+        for (uint32_t y = 1; y < key->height; y++)
+            memmove(s_dump_scratch + (size_t)y * key->width,
+                    s_dump_scratch + (size_t)y * src_w,
+                    (size_t)key->width * sizeof(uint32_t));
+    }
     if (!key->orig_has_alpha) {
         sr_texrep_strip_alpha(s_dump_scratch, key->width, key->height);
     }
@@ -782,7 +824,10 @@ void sr_texrep_flush_index(void) {
 /* ---- Key computation --------------------------------------------------- */
 
 /* Byte layout of the level-0 texels the sampler can actually reach. Only these bytes feed
- * the key, so atlas neighbours outside the bound rectangle (stride > width) cannot change it. */
+ * the key, so atlas neighbours outside the bound rectangle (stride > width) cannot change it.
+ * kw x kh (<= w x h) is the top-left rectangle that draws sample (see the reach table below);
+ * when it equals the declared size the layout is exactly the pre-T9 one, so full-reach keys
+ * are unchanged. */
 typedef struct TexSpan {
     uint32_t row_bytes;   /* bytes hashed per row group                         */
     uint32_t pitch;       /* byte distance between row groups                   */
@@ -790,31 +835,41 @@ typedef struct TexSpan {
     uint32_t extent;      /* bytes from base to end of the last hashed group    */
 } TexSpan;
 
-static int tex_span(const GeState *ge, uint32_t w, uint32_t h, uint32_t fmt, TexSpan *out) {
+static int tex_span(const GeState *ge, uint32_t w, uint32_t h, uint32_t kw, uint32_t kh,
+                    uint32_t fmt, TexSpan *out) {
     uint32_t bits = ge_texture_bits_per_pixel(fmt);
     uint32_t stride = ge_texture_buffer_width(fmt, ge->tex_bufw);
-    if (!bits || !stride) return 0;
-    if (stride < w) stride = w; /* sampler wraps inside the texture; hash what it reads */
+    if (!bits || !stride || !kw || !kh || kw > w || kh > h) return 0;
+    int full = (kw == w && kh == h);
+    /* Full-size keys keep the pre-T9 layout (pitch widened to the declared width) so existing
+     * packs still match. Bounded keys use the real layout: the sampler addresses rows by the
+     * buffer width, and games often set it to the image width (112 for 112x72 card art in a
+     * 128x128 texture), so the hashed bytes are exactly the image's leading kw x kh texels. */
+    if (full && stride < w) stride = w;
+    memset(out, 0, sizeof(*out));
     if (fmt >= 8u) {
         uint32_t block = (fmt == 8u) ? 8u : 16u;
-        out->row_bytes = ((w + 3u) / 4u) * block;
+        out->row_bytes = ((kw + 3u) / 4u) * block;
         out->pitch = ((stride + 3u) / 4u) * block;
-        out->rows = (h + 3u) / 4u;
+        out->rows = (kh + 3u) / 4u;
     } else if (ge->tex_swizzle) {
-        /* Swizzled: 16-byte x 8-row blocks, laid out block-row by block-row. */
+        /* Swizzled: 16-byte x 8-row blocks, laid out block-row by block-row. A bounded reach is
+         * a whole number of blocks (reach_quantize), so it covers whole block rows. */
         uint32_t pitch_bytes = (stride * bits) / 8u;
-        uint32_t w_bytes = (w * bits + 7u) / 8u;
+        uint32_t w_bytes = (kw * bits + 7u) / 8u;
         uint32_t blocks = (w_bytes + 15u) / 16u;
         out->row_bytes = blocks * 128u;
         out->pitch = pitch_bytes * 8u;
-        out->rows = (h + 7u) / 8u;
-        if (out->row_bytes > out->pitch) out->row_bytes = out->pitch;
+        out->rows = (kh + 7u) / 8u;
+        if (full && out->row_bytes > out->pitch) out->row_bytes = out->pitch;
     } else {
-        out->row_bytes = (w * bits + 7u) / 8u;
+        out->row_bytes = (kw * bits + 7u) / 8u;
         out->pitch = (stride * bits) / 8u;
-        out->rows = h;
+        out->rows = kh;
     }
     if (!out->row_bytes || !out->pitch || !out->rows) return 0;
+    /* row_bytes > pitch (a bounded reach wider than the buffer) reads on into the following
+     * rows: the extent below is then one contiguous range, hashed as such. */
     uint64_t extent = (uint64_t)(out->rows - 1u) * out->pitch + out->row_bytes;
     if (extent > 0x00800000u) return 0;
     out->extent = (uint32_t)extent;
@@ -831,7 +886,176 @@ static int addr_is_vram(uint32_t addr) {
     return (SR_PHYS(addr) & 0x0F000000u) == 0x04000000u; /* eDRAM and its mirrors */
 }
 
-int sr_texrep_compute_key(const GeState *ge, SrTexRepKey *out) {
+/* ---- Sampled-reach table (P1.2-T9) --------------------------------------
+ * Games often declare a power-of-two texture larger than the image (112x72 card art in a
+ * 128x128 texture, 480x272 screens in 512x512) and never sample the spare texels, which hold
+ * whatever RAM follows the image. Hashing them makes keys depend on unrelated memory. Each
+ * texture identity (address, format, declared size, buffer width, swizzle; the CLUT does not
+ * matter) records the largest top-left rectangle any draw has sampled, and only that is hashed.
+ * The reach only grows, so a stale entry can at worst fall back to the old full-size key.
+ *
+ * Reach is rounded up to whole 16-byte x 8-row blocks (4x4 for DXT). Every image on the disc
+ * (9,096/9,096 TXP images) is a whole number of such blocks, so the rounding never takes in
+ * foreign RAM, while it absorbs the game's habit of ending UVs one texel short (a 480x272
+ * screen drawn with UVs up to 479,271) and makes swizzled spans whole block rows. */
+
+typedef struct ReachEntry {
+    uint8_t used;
+    uint32_t addr; /* physical */
+    uint32_t fmt;
+    uint32_t w;
+    uint32_t h;
+    uint32_t bufw;
+    uint32_t swizzle;
+    uint32_t ru; /* reach in texels: 1..w */
+    uint32_t rv; /* reach in texels: 1..h */
+} ReachEntry;
+
+static void cache_l1_reset(void);
+
+static ReachEntry *s_reach_table = NULL;
+static size_t s_reach_cap = 0;
+static size_t s_reach_count = 0;
+static ReachEntry *s_reach_memo = NULL;
+static uint32_t s_reach_gen = 1;
+static int s_reach_log = 0; /* SR_TEXREP_REACH_LOG=1: one stderr line per new/grown reach */
+
+static uint64_t reach_hash(uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h,
+                           uint32_t bufw, uint32_t swizzle) {
+    uint64_t x = (uint64_t)addr ^ ((uint64_t)fmt << 32) ^ ((uint64_t)w << 36) ^
+                 ((uint64_t)h << 46) ^ ((uint64_t)bufw << 20) ^ ((uint64_t)swizzle << 63);
+    x *= 0x9e3779b97f4a7c15ull;
+    return x ^ (x >> 31);
+}
+
+static int reach_matches(const ReachEntry *e, uint32_t addr, uint32_t fmt, uint32_t w,
+                         uint32_t h, uint32_t bufw, uint32_t swizzle) {
+    return e->used && e->addr == addr && e->fmt == fmt && e->w == w && e->h == h &&
+           e->bufw == bufw && e->swizzle == swizzle;
+}
+
+static void reach_grow_table(void) {
+    size_t new_cap = s_reach_cap ? s_reach_cap * 2u : 1024u;
+    ReachEntry *nt = (ReachEntry *)calloc(new_cap, sizeof(*nt));
+    if (!nt) return;
+    for (size_t i = 0; i < s_reach_cap; i++) {
+        const ReachEntry *e = &s_reach_table[i];
+        if (!e->used) continue;
+        size_t idx = (size_t)(reach_hash(e->addr, e->fmt, e->w, e->h, e->bufw, e->swizzle) &
+                              (new_cap - 1u));
+        while (nt[idx].used) idx = (idx + 1u) & (new_cap - 1u);
+        nt[idx] = *e;
+    }
+    free(s_reach_table);
+    s_reach_table = nt;
+    s_reach_cap = new_cap;
+    s_reach_memo = NULL;
+}
+
+static ReachEntry *reach_find(const GeState *ge, int create) {
+    uint32_t addr = SR_PHYS(ge->tex_addr);
+    uint32_t fmt = ge->tex_fmt & 15u;
+    uint32_t w = (uint32_t)ge->tex_w;
+    uint32_t h = (uint32_t)ge->tex_h;
+    uint32_t bufw = ge->tex_bufw;
+    uint32_t swizzle = ge->tex_swizzle ? 1u : 0u;
+    ReachEntry *m = s_reach_memo;
+    if (m && reach_matches(m, addr, fmt, w, h, bufw, swizzle)) return m;
+    if (create && (!s_reach_cap || (s_reach_count + 1u) * 2u >= s_reach_cap))
+        reach_grow_table();
+    if (!s_reach_cap) return NULL;
+    size_t idx = (size_t)(reach_hash(addr, fmt, w, h, bufw, swizzle) & (s_reach_cap - 1u));
+    while (s_reach_table[idx].used) {
+        ReachEntry *e = &s_reach_table[idx];
+        if (reach_matches(e, addr, fmt, w, h, bufw, swizzle)) {
+            s_reach_memo = e;
+            return e;
+        }
+        idx = (idx + 1u) & (s_reach_cap - 1u);
+    }
+    if (!create) return NULL;
+    ReachEntry *e = &s_reach_table[idx];
+    e->used = 1;
+    e->addr = addr;
+    e->fmt = fmt;
+    e->w = w;
+    e->h = h;
+    e->bufw = bufw;
+    e->swizzle = swizzle;
+    e->ru = w; /* no entry meant "full"; the caller sets the first real reach */
+    e->rv = h;
+    s_reach_count++;
+    s_reach_memo = e;
+    return e;
+}
+
+static void reach_changed(void) {
+    /* Keys of every cached slot for this texture are stale: re-validate all of them. */
+    s_reach_gen++;
+    if (!s_reach_gen) s_reach_gen = 1;
+    s_flush_epoch++;
+    if (!s_flush_epoch) s_flush_epoch = 1;
+    cache_l1_reset();
+}
+
+static uint32_t reach_quantize(uint32_t reach, uint32_t unit, uint32_t size) {
+    if (reach < 1u) reach = 1u;
+    reach = ((reach + unit - 1u) / unit) * unit;
+    return reach > size ? size : reach;
+}
+
+void sr_texrep_note_reach(const GeState *ge, uint32_t reach_u, uint32_t reach_v) {
+    if (!g_sr_texrep_active || !ge) return;
+    uint32_t w = (uint32_t)ge->tex_w, h = (uint32_t)ge->tex_h;
+    uint32_t fmt = ge->tex_fmt & 15u;
+    if (!w || !h || w > 512u || h > 512u || fmt > 10u) return;
+    /* VRAM textures are skipped before hashing unless a pack opts in: no reach needed. */
+    if (addr_is_vram(ge->tex_addr) && !s_allow_vram && !s_vram_allow) return;
+    if (fmt >= 8u) {
+        reach_u = reach_quantize(reach_u, 4u, w);
+        reach_v = reach_quantize(reach_v, 4u, h);
+    } else {
+        uint32_t bits = ge_texture_bits_per_pixel(fmt);
+        if (!bits) return;
+        reach_u = reach_quantize(reach_u, 128u / bits, w);
+        reach_v = reach_quantize(reach_v, 8u, h);
+    }
+    size_t before = s_reach_count;
+    ReachEntry *e = reach_find(ge, 1);
+    if (!e) return;
+    if (s_reach_count != before) {
+        /* First sight: the effective reach was the full size until now. */
+        e->ru = reach_u;
+        e->rv = reach_v;
+        if (s_reach_log)
+            fprintf(stderr, "texrep: reach new  addr=%08x fmt=%s %ux%u bufw=%u swz=%u -> %ux%u\n",
+                    e->addr, sr_texrep_fmt_name(fmt), w, h, e->bufw, e->swizzle, e->ru, e->rv);
+        if (reach_u != w || reach_v != h) reach_changed();
+        return;
+    }
+    if (reach_u <= e->ru && reach_v <= e->rv) return;
+    if (s_reach_log)
+        fprintf(stderr, "texrep: reach grow addr=%08x fmt=%s %ux%u bufw=%u swz=%u %ux%u -> %ux%u\n",
+                e->addr, sr_texrep_fmt_name(fmt), w, h, e->bufw, e->swizzle, e->ru, e->rv,
+                reach_u > e->ru ? reach_u : e->ru, reach_v > e->rv ? reach_v : e->rv);
+    if (reach_u > e->ru) e->ru = reach_u;
+    if (reach_v > e->rv) e->rv = reach_v;
+    s_stats.reach_growths++;
+    reach_changed();
+}
+
+int sr_texrep_reach_is_full(const GeState *ge) {
+    if (!g_sr_texrep_active || !ge) return 1;
+    if (addr_is_vram(ge->tex_addr) && !s_allow_vram && !s_vram_allow) return 1; /* not tracked */
+    ReachEntry *e = reach_find(ge, 0);
+    return e && e->ru >= (uint32_t)ge->tex_w && e->rv >= (uint32_t)ge->tex_h;
+}
+
+uint32_t sr_texrep_reach_generation(void) {
+    return s_reach_gen;
+}
+
+static int compute_key_impl(const GeState *ge, SrTexRepKey *out, int use_reach) {
     if (!ge || !out) return 0;
     memset(out, 0, sizeof(*out)); /* keys are compared with memcmp: zero the padding */
     uint32_t w = (uint32_t)ge->tex_w;
@@ -839,9 +1063,18 @@ int sr_texrep_compute_key(const GeState *ge, SrTexRepKey *out) {
     uint32_t fmt = ge->tex_fmt & 15u;
     if (!w || !h || w > 512u || h > 512u || fmt > 10u) return 0;
 
+    uint32_t kw = w, kh = h;
+    if (use_reach && s_reach_cap) {
+        const ReachEntry *re = reach_find(ge, 0);
+        if (re) {
+            kw = re->ru;
+            kh = re->rv;
+        }
+    }
+
     uint32_t addr = ge->tex_addr;
     TexSpan span;
-    if (!tex_span(ge, w, h, fmt, &span) || !tex_range_ok(addr, span.extent)) return 0;
+    if (!tex_span(ge, w, h, kw, kh, fmt, &span) || !tex_range_ok(addr, span.extent)) return 0;
 
     uint32_t swizzle = ge->tex_swizzle ? 1u : 0u;
     uint64_t clut_hash = 0;
@@ -874,15 +1107,15 @@ int sr_texrep_compute_key(const GeState *ge, SrTexRepKey *out) {
     sr_prepare_read(addr, span.extent);
     const uint8_t *texels = (const uint8_t *)SR_HOST(addr);
     uint8_t hdr[16];
-    write_le32(hdr + 0, w);
-    write_le32(hdr + 4, h);
+    write_le32(hdr + 0, kw);
+    write_le32(hdr + 4, kh);
     write_le32(hdr + 8, fmt);
     write_le32(hdr + 12, swizzle);
 
     XXH3_state_t st;
     XXH3_64bits_reset(&st);
     XXH3_64bits_update(&st, hdr, sizeof(hdr));
-    if (span.row_bytes == span.pitch) {
+    if (span.row_bytes >= span.pitch) {
         XXH3_64bits_update(&st, texels, (size_t)span.extent);
     } else {
         for (uint32_t r = 0; r < span.rows; r++)
@@ -892,11 +1125,13 @@ int sr_texrep_compute_key(const GeState *ge, SrTexRepKey *out) {
 
     out->tex_hash = tex_hash;
     out->clut_hash = clut_hash;
-    out->width = w;
-    out->height = h;
+    out->width = kw;
+    out->height = kh;
     out->fmt = fmt;
     out->swizzle = swizzle;
     out->orig_has_alpha = orig_has_alpha;
+    out->src_width = w;
+    out->src_height = h;
 
     if (addr_is_vram(addr)) {
         char kstr[80];
@@ -907,6 +1142,14 @@ int sr_texrep_compute_key(const GeState *ge, SrTexRepKey *out) {
         }
     }
     return 1;
+}
+
+int sr_texrep_compute_key(const GeState *ge, SrTexRepKey *out) {
+    return compute_key_impl(ge, out, 1);
+}
+
+int sr_texrep_compute_full_key(const GeState *ge, SrTexRepKey *out) {
+    return compute_key_impl(ge, out, 0);
 }
 
 /* ---- Two-level low-overhead cache --------------------------------------
@@ -939,6 +1182,10 @@ typedef struct CacheSlot {
 
 static CacheSlot s_l2[TEXREP_L2_SIZE];
 static CacheSlot *s_l1 = NULL;
+
+static void cache_l1_reset(void) {
+    s_l1 = NULL;
+}
 
 static uint32_t cache_slot_index(
     uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride,
@@ -1035,7 +1282,7 @@ const SrTexRepImage *sr_texrep_resolve(const GeState *ge, uint32_t present) {
     slot->flush_epoch = s_flush_epoch;
     {
         TexSpan span;
-        slot->extent = tex_span(ge, w, h, fmt, &span) ? span.extent : w * h * 4u;
+        slot->extent = tex_span(ge, w, h, w, h, fmt, &span) ? span.extent : w * h * 4u;
     }
     if (!have_key) {
         slot->skipped = 1;
@@ -1043,7 +1290,18 @@ const SrTexRepImage *sr_texrep_resolve(const GeState *ge, uint32_t present) {
         return NULL;
     }
     slot->key = key;
-    if (s_pack_enabled && s_pack_count > 0) slot->image = texrep_lookup(&slot->key);
+    if (s_pack_enabled && s_pack_count > 0) {
+        slot->image = texrep_lookup(&slot->key);
+        /* Packs made before reach-bounded keys name the declared size (and card maps give CLUT
+         * aliases at it): fall back to the full-size key when the pack has that size at all. */
+        if (!slot->image && (key.width != w || key.height != h) && pack_has_dims(fmt, w, h)) {
+            SrTexRepKey full;
+            if (sr_texrep_compute_full_key(ge, &full)) {
+                slot->image = texrep_lookup(&full);
+                if (slot->image) s_stats.legacy_hits++;
+            }
+        }
+    }
     return slot_hit(slot, present);
 }
 
@@ -1103,6 +1361,14 @@ static void texrep_free_all(void) {
     }
     s_vram_allow = NULL;
 
+    free(s_reach_table);
+    s_reach_table = NULL;
+    s_reach_cap = 0;
+    s_reach_count = 0;
+    s_reach_memo = NULL;
+    s_pack_dims_count = 0;
+    s_pack_dims_overflow = 0;
+
     memset(s_l2, 0, sizeof(s_l2));
     s_l1 = NULL;
     memset(&s_stats, 0, sizeof(s_stats));
@@ -1146,6 +1412,8 @@ void sr_texrep_init(void) {
     const char *pack_dir = getenv("SR_TEXPACK_DIR");
     const char *av = getenv("SR_TEXREP_ALLOW_VRAM");
     int allow_vram = (av && av[0] && strcmp(av, "0") != 0) ? 1 : 0;
+    const char *rl = getenv("SR_TEXREP_REACH_LOG");
+    s_reach_log = (rl && rl[0] && strcmp(rl, "0") != 0) ? 1 : 0;
     texrep_init_paths(dump_dir, pack_dir, allow_vram);
 }
 
