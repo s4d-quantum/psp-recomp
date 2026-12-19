@@ -1,6 +1,7 @@
 #include "recomp.h"
 
 #include <stddef.h>
+#include <stdio.h>
 
 #define A0 (s->r[4])
 #define A1 (s->r[5])
@@ -155,6 +156,28 @@ static uint32_t h_net_get_local_ether_addr(CpuState *s) {
     return SCE_NET_ERROR_LOCAL_ADDR_UNAVAILABLE;
 }
 
+static uint32_t h_net_ether_ntostr(CpuState *s) {
+    if (!A0 || !A1) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    char buf[18];
+    snprintf(
+        buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+        MEM_R8(A0 + 0u), MEM_R8(A0 + 1u), MEM_R8(A0 + 2u),
+        MEM_R8(A0 + 3u), MEM_R8(A0 + 4u), MEM_R8(A0 + 5u));
+    for (uint32_t i = 0; i < 18u; i++) MEM_W8(A1 + i, (uint8_t)buf[i]);
+    return 0;
+}
+
+static uint32_t h_adhocctl_get_state(CpuState *s) {
+    if (!A0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    MEM_W32(A0, 0u); /* disconnected */
+    return 0;
+}
+
+static uint32_t h_adhoc_matching_create(CpuState *s) {
+    (void)s;
+    return 1u; /* dummy matching id */
+}
+
 static uint32_t h_wlan_get_ether_addr(CpuState *s) {
     if (!A0) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     for (int i = 0; i < 6; i++) MEM_W8(A0 + (uint32_t)i, s_mac[i]);
@@ -230,9 +253,16 @@ static const NetHleEntry s_net_hle[] = {
 
     { 0x2a2a1e07u, "sceNetAdhocMatchingInit", h_success },
     { 0x7945ecdau, "sceNetAdhocMatchingTerm", h_success },
+    { 0xca5eda6fu, "sceNetAdhocMatchingCreate", h_adhoc_matching_create },
+    { 0x93ef3843u, "sceNetAdhocMatchingStart", h_success },
+    { 0x32b156b3u, "sceNetAdhocMatchingStop", h_success },
+    { 0x5e3d4b79u, "sceNetAdhocMatchingSelectTarget", h_adhoc_offline },
+    { 0xea3c6108u, "sceNetAdhocMatchingCancelTarget", h_success },
+    { 0xf16eaf4fu, "sceNetAdhocMatchingDelete", h_success },
     { 0x20b317a0u, "sceNetAdhocctlAddHandler", h_adhocctl_add_handler },
     { 0x34401d65u, "sceNetAdhocctlDisconnect", h_success },
     { 0x6402490bu, "sceNetAdhocctlDelHandler", h_success },
+    { 0x75ecd386u, "sceNetAdhocctlGetState", h_adhocctl_get_state },
     { 0x9d689e13u, "sceNetAdhocctlTerm", h_success },
     { 0xe26f226eu, "sceNetAdhocctlInit", h_adhocctl_init },
     { 0x0ad043edu, "sceNetAdhocctlConnect", h_adhocctl_offline },
@@ -240,6 +270,7 @@ static const NetHleEntry s_net_hle[] = {
 
     { 0xa62c6f57u, "sceNetAdhocTerm", h_success },
     { 0xe1d621d7u, "sceNetAdhocInit", h_success },
+    { 0x73bfd52du, "sceNetAdhocSetSocketAlert", h_success },
     { 0x157e6225u, "sceNetAdhocPtpClose", h_adhoc_offline },
     { 0x4da4c788u, "sceNetAdhocPtpSend", h_adhoc_offline },
     { 0x6f92741bu, "sceNetAdhocPdpCreate", h_adhoc_offline },
@@ -258,6 +289,7 @@ static const NetHleEntry s_net_hle[] = {
     { 0x281928a9u, "sceNetTerm", h_success },
     { 0x39af39a6u, "sceNetInit", h_success },
     { 0x0bf0a3aeu, "sceNetGetLocalEtherAddr", h_net_get_local_ether_addr },
+    { 0x89360950u, "sceNetEtherNtostr", h_net_ether_ntostr },
 
     { 0x0c622081u, "sceWlanGetEtherAddr", h_wlan_get_ether_addr },
     { 0x93440b11u, "sceWlanDevIsPowerOn", h_wlan_off },

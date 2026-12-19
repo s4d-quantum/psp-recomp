@@ -10,6 +10,7 @@
 #ifndef PSP_RECOMP_RT_H
 #define PSP_RECOMP_RT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct CpuState {
@@ -171,6 +172,19 @@ void     sr_interpret_direct_module(
              CpuState *s, uint32_t target, const char *module);
 void     sr_interpret_entry(CpuState *s);
 int      sr_interp_reports_write(void);
+typedef struct SrInterpProfileSummary {
+    const char *module;
+    uint32_t target;
+    uint64_t calls;
+    uint64_t instructions;
+    uint64_t syscalls;
+    uint64_t native_handoffs;
+    uint64_t step_limits;
+    uint64_t returns;
+    uint64_t failures;
+} SrInterpProfileSummary;
+size_t   sr_interp_profile_count(void);
+int      sr_interp_profile_get(size_t index, SrInterpProfileSummary *out);
 void     dispatch(CpuState *s, uint32_t target);
 
 #if defined(__clang__)

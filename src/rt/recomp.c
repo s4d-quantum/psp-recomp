@@ -1,6 +1,7 @@
 /* Runtime implementation. See recomp.h. */
 
 #include "recomp.h"
+#include "checkpoint.h"
 #include "perf_stats.h"
 #include "settings_path.h"
 
@@ -421,7 +422,7 @@ static size_t sr_interp_profile_begin(
     sr_interp_report_configure(
         "SR_INTERP_PROFILE", &s_interp_profile_enabled,
         s_interp_profile_path, sizeof(s_interp_profile_path));
-    if (!s_interp_profile_enabled) return SIZE_MAX;
+    if (!s_interp_profile_enabled && !sr_checkpoint_active()) return SIZE_MAX;
     for (size_t i = 0; i < s_interp_profile_count; i++) {
         if (s_interp_profiles[i].target == target &&
             strcmp(s_interp_profiles[i].module, label) == 0) {
@@ -558,6 +559,25 @@ int sr_interp_reports_write(void) {
     int profile_ok = sr_interp_profile_write();
     int misses_ok = sr_interp_miss_write();
     return profile_ok && misses_ok;
+}
+
+size_t sr_interp_profile_count(void) {
+    return s_interp_profile_count;
+}
+
+int sr_interp_profile_get(size_t index, SrInterpProfileSummary *out) {
+    if (!out || index >= s_interp_profile_count) return 0;
+    const SrInterpProfile *p = &s_interp_profiles[index];
+    out->module = p->module;
+    out->target = p->target;
+    out->calls = p->calls;
+    out->instructions = p->instructions;
+    out->syscalls = p->syscalls;
+    out->native_handoffs = p->native_handoffs;
+    out->step_limits = p->step_limits;
+    out->returns = p->returns;
+    out->failures = p->failures;
+    return 1;
 }
 
 static void sr_log_interp_miss(
@@ -803,6 +823,7 @@ void sr_interpret_entry(CpuState *s) {
         "dispatch: interpreter stopped at 0x%08x op=0x%08x after %llu steps: %s\n",
         stop.pc, stop.op, (unsigned long long)stop.steps,
         sr_interp_reason_name(stop.reason));
+    sr_checkpoint_note_failure("interpreter_stops");
     {
         SrInterpProfile *profile =
             sr_interp_profile_at(profile_index);
@@ -816,6 +837,7 @@ void sr_interpret_entry(CpuState *s) {
         if (permissive < 0)
             permissive = getenv("SR_DISPATCH_PERMISSIVE") ? 1 : 0;
         if (permissive) {
+            sr_checkpoint_note_failure("permissive_fallbacks");
             fprintf(stderr, "dispatch: permissive no-op return after interpreter failure\n");
             s->r[2] = 0;
             s->interp_depth--;

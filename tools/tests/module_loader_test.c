@@ -81,6 +81,25 @@ uint32_t sr_ba_alloc(
     return allocator->base;
 }
 
+uint32_t sr_ba_alloc_at(
+    SrBlockAlloc *allocator, uint32_t position, uint32_t size, const char *tag) {
+    (void)allocator; (void)position; (void)size; (void)tag;
+    return SR_BA_FAIL;
+}
+
+int sr_warp_active(void) { return 0; }
+
+void sr_checkpoint_note_module(
+    const char *name, const char *path,
+    uint32_t uid, uint32_t base, uint32_t size,
+    uint32_t entry, uint32_t gp,
+    int native, int hle_replaced,
+    const char *dispatch_table) {
+    (void)name; (void)path; (void)uid; (void)base; (void)size;
+    (void)entry; (void)gp; (void)native; (void)hle_replaced;
+    (void)dispatch_table;
+}
+
 int sr_ba_free(SrBlockAlloc *allocator, uint32_t position) {
     if (!allocator->allocated || position != allocator->base)
         return 0;

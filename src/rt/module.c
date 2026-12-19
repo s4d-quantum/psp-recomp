@@ -8,6 +8,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "checkpoint.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -523,6 +524,9 @@ static uint32_t create_fake_module(const char *path) {
         fprintf(
             stderr, "module loader: HLE-only module %s uid=0x%x\n",
             module->name, module->uid);
+    sr_checkpoint_note_module(
+        module->name, module->path, module->uid,
+        0, 0, 0, 0, 0, 1, NULL);
     return module->uid;
 }
 
@@ -602,6 +606,26 @@ uint32_t sr_module_load_image(
     uint32_t base =
         sr_ba_alloc(sr_kmem_user(), &allocation_size, 0, tag);
     if (base == SR_BA_FAIL) return SCE_KERNEL_ERROR_NO_MEMORY;
+    if (sr_warp_active() && policy && policy->native_dispatch &&
+        policy->native_base) {
+        const SrModulePolicyEntry *matched =
+            module_policy_for_base(policy, base);
+        if (!matched || matched->native_base != base) {
+            uint32_t wanted = (allocation_size + 0xffu) & ~0xffu;
+            sr_ba_free(sr_kmem_user(), base);
+            uint32_t pinned = sr_ba_alloc_at(
+                sr_kmem_user(), policy->native_base, wanted, tag);
+            if (pinned != SR_BA_FAIL) {
+                base = pinned;
+                allocation_size = wanted;
+            } else {
+                base = sr_ba_alloc(
+                    sr_kmem_user(), &allocation_size, 0, tag);
+                if (base == SR_BA_FAIL)
+                    return SCE_KERNEL_ERROR_NO_MEMORY;
+            }
+        }
+    }
     if (getenv("SR_MODULE_LOG"))
         fprintf(
             stderr,
@@ -786,6 +810,12 @@ uint32_t sr_module_load_image(
             module->entry, module->gp,
             module->hle_replaced ? " (HLE replaced)" : "",
             module->native_dispatch ? " (native)" : "");
+    sr_checkpoint_note_module(
+        module->name, module->path, module->uid,
+        module->base, module->size, module->entry, module->gp,
+        module->native_dispatch != NULL,
+        module->hle_replaced,
+        module->native_dispatch ? module->native_dispatch->name : NULL);
     return module->uid;
 }
 

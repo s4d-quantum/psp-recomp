@@ -19,6 +19,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "graphics_config.h"
+#include "checkpoint.h"
 #include "graphics_settings.h"
 #include "input_config.h"
 #include "input_settings.h"
@@ -266,13 +267,22 @@ static void set_environment(const char *name, const char *value) {
  *   --log <file>         log file (default <data-dir>/logs/<exe>.log; SR_LOG=0 turns it off)
  *   --fullscreen         start full screen (sets SR_FULLSCREEN=1)
  * Returns the new argc, or -1 after printing an error. */
-static int take_player_options(int argc, char **argv, const char **log_path) {
+static int take_player_options(
+    int argc, char **argv, const char **log_path,
+    int *headless, const char **renderer) {
     int kept = 1;
     for (int i = 1; i < argc; i++) {
         const char *name = argv[i];
         int takes_value = strcmp(name, "--game") == 0 ||
                           strcmp(name, "--data-dir") == 0 ||
-                          strcmp(name, "--log") == 0;
+                          strcmp(name, "--log") == 0 ||
+                          strcmp(name, "--renderer") == 0 ||
+                          strcmp(name, "--max-presents") == 0 ||
+                          strcmp(name, "--pad") == 0 ||
+                          strcmp(name, "--checkpoints") == 0 ||
+                          strcmp(name, "--checkpoint-json") == 0 ||
+                          strcmp(name, "--warp") == 0 ||
+                          strcmp(name, "--seed") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -291,13 +301,46 @@ static int take_player_options(int argc, char **argv, const char **log_path) {
                 set_environment("PSP_ISO", value);
             } else if (strcmp(name, "--data-dir") == 0) {
                 set_environment("SR_DATA_DIR", value);
-            } else {
+            } else if (strcmp(name, "--log") == 0) {
                 *log_path = value;
+            } else if (strcmp(name, "--renderer") == 0) {
+                if (strcmp(value, "software") == 0 || strcmp(value, "sw") == 0) {
+                    set_environment("SR_GPU", "sw");
+                    if (renderer) *renderer = "sw";
+                } else if (strcmp(value, "vulkan") == 0 || strcmp(value, "vk") == 0) {
+                    set_environment("SR_GPU", "vk");
+                    if (renderer) *renderer = "vk";
+                } else {
+                    fprintf(stderr, "invalid --renderer value '%s' (expected software|sw|vulkan|vk)\n", value);
+                    return -1;
+                }
+            } else if (strcmp(name, "--max-presents") == 0) {
+                set_environment("SR_EXIT_AFTER_PRESENT", value);
+                if (!getenv("SR_FAST_FORWARD_PRESENT"))
+                    set_environment("SR_FAST_FORWARD_PRESENT", value);
+            } else if (strcmp(name, "--pad") == 0) {
+                set_environment("SR_PADSCRIPT", value);
+            } else if (strcmp(name, "--checkpoints") == 0) {
+                set_environment("SR_CHECKPOINT_PRESENTS", value);
+            } else if (strcmp(name, "--checkpoint-json") == 0) {
+                set_environment("SR_CHECKPOINT_JSON", value);
+            } else if (strcmp(name, "--warp") == 0) {
+                set_environment("SR_WARP_STAGE", value);
+            } else if (strcmp(name, "--seed") == 0) {
+                set_environment("SR_SEED", value);
             }
             continue;
         }
         if (strcmp(name, "--fullscreen") == 0) {
             set_environment("SR_FULLSCREEN", "1");
+            continue;
+        }
+        if (strcmp(name, "--headless") == 0) {
+            set_environment("SR_HEADLESS", "1");
+            set_environment("SR_NO_DIALOGS", "1");
+            if (!getenv("SR_NOAUDIO") && !getenv("SR_AUDIO_LOG"))
+                set_environment("SR_NOAUDIO", "1");
+            if (headless) *headless = 1;
             continue;
         }
         argv[kept++] = argv[i];
@@ -332,6 +375,8 @@ int main(int argc, char **argv) {
     int launch_from_config = 0;
     int configured_launch = 0;
     int iso_ready = 0;
+    int headless = 0;
+    const char *renderer = "sw";
 
 #ifdef _WIN32
     SetUnhandledExceptionFilter(sr_crash_filter);
@@ -350,8 +395,12 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    argc = take_player_options(argc, argv, &log_path);
+    argc = take_player_options(argc, argv, &log_path, &headless, &renderer);
     if (argc < 0) return 2;
+    sr_checkpoint_init();
+    if (headless && strcmp(renderer, "vk") != 0 && !getenv("SDL_VIDEODRIVER")) {
+        set_environment("SDL_VIDEODRIVER", "dummy");
+    }
 
 #ifdef __APPLE__
     if (argc == 1) {
@@ -399,6 +448,57 @@ int main(int argc, char **argv) {
 #endif
             break;
         }
+    }
+
+    if (headless && argc == 1) {
+#ifdef SR_CONFIG_BOOT_IMAGE
+        char image_path[MAX_PATH];
+        char path_error[256];
+        long len;
+        uint8_t *img;
+        const char *open_path = image_path;
+        start_log(log_path);
+        if (!sr_resource_path(
+                SR_CONFIG_BOOT_IMAGE,
+                image_path,
+                sizeof(image_path),
+                path_error,
+                sizeof(path_error))) {
+            FILE *probe = fopen(SR_CONFIG_BOOT_IMAGE, "rb");
+            if (!probe) {
+                fprintf(stderr, "headless: %s\n", path_error);
+                launch_error(
+                    "Cannot locate the game image in the application resources.");
+                return 2;
+            }
+            fclose(probe);
+            open_path = SR_CONFIG_BOOT_IMAGE;
+        } else {
+            FILE *probe = fopen(image_path, "rb");
+            if (!probe) {
+                probe = fopen(SR_CONFIG_BOOT_IMAGE, "rb");
+                if (probe) {
+                    fclose(probe);
+                    open_path = SR_CONFIG_BOOT_IMAGE;
+                }
+            } else {
+                fclose(probe);
+            }
+        }
+        if (!sr_startup_validate()) return 2;
+        img = read_file(open_path, &len);
+        entry = SR_CONFIG_BOOT_ENTRY;
+        out = "none";
+        standalone = 1;
+        launch_from_config = (strcmp(renderer, "vk") == 0);
+        sr_mem_init();
+        sr_load_segment(SR_CONFIG_BOOT_BASE, img, (uint32_t)len);
+        goto have_image;
+#else
+        launch_error(
+            "This build does not define a game image for headless launch.");
+        return 2;
+#endif
     }
 
     if (configured_launch) {
@@ -554,6 +654,7 @@ have_image:;
         fn(&s);
     }
     sr_trace_close();
+    sr_checkpoint_write(0, 0);
     fprintf(stderr, "done (hit_hle=%d)\n", sr_hit_hle);
     return 0;
 }

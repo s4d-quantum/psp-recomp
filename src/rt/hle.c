@@ -16,6 +16,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
 #include "audio.h"
+#include "checkpoint.h"
 #include "atrac_decode.h"
 #include "display_state.h"
 #include "graphics_config.h"
@@ -2769,6 +2770,16 @@ static uint32_t h_AudioOutputPannedBlocking(CpuState *s) {
     /* sceAudioOutputPannedBlocking(ch, leftvol, rightvol, buf) */
     return audio_output(s, A0, A3, (int)(A1 & 0xFFFF), (int)(A2 & 0xFFFF));
 }
+static uint32_t h_SelfStopUnloadModule(CpuState *s) {
+    sched_exit_delete_current((int32_t)A0);
+    return 0;
+}
+
+static uint32_t h_ReleaseWaitThread(CpuState *s) {
+    sched_thread_wakeup(A0);
+    return 0;
+}
+
 static uint32_t h_AudioRestLen(CpuState *s) { (void)s; return 0; }         /* never backed up */
 
 /* sceAudioOutput2*: the SRC channel (PPSSPP sceAudio.cpp), stereo at 44.1 kHz here. */
@@ -4114,6 +4125,7 @@ static void runtime_exit_cleanly(int code) {
         code = 2;
     if (!sr_interp_reports_write() && code == 0)
         code = 2;
+    sr_checkpoint_write(s_present_count, code);
     mpeg_runtime_shutdown();
     sr_audio_shutdown();
     gui_shutdown();
@@ -4205,6 +4217,8 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     present_perf_init();
     if (A0) {
         s_present_count++;
+        sr_checkpoint_on_present(
+            s_present_count, s_vcount, A0, (int)A2, A1 ? A1 : 512u);
 #ifdef SR_SKIP_STARTUP_HOOK
         {
             const SrGraphicsConfig *config = sr_graphics_config_get();
@@ -5230,6 +5244,7 @@ void sr_hle_init(void) {
     sr_hle_register(0x0da7535e, "sceFontGetFontInfo", h_FontGetFontInfo);
     sr_hle_register(0xdcc80c2f, "sceFontGetCharInfo", h_FontGetCharInfo);
     sr_hle_register(0x980f4895, "sceFontGetCharGlyphImage", h_FontGetCharGlyphImage);
+    sr_hle_register(0xca1e6945, "sceFontGetCharGlyphImage_Clip", h_FontGetCharGlyphImage);
     sr_hle_register(0x099ef33c, "sceFontFindOptimumFont", h_FontFindOptimumFont);
     sr_hle_register(0x3aea8cb6, "sceFontClose", h_ok);
     sr_hle_register(0xd97f94d8, "sceDmacTryMemcpy", h_DmacMemcpy);
@@ -5246,7 +5261,14 @@ void sr_hle_init(void) {
     sr_hle_register(0xf0a26395, "sceKernelGetModuleId", h_GetModuleId);
     sr_hle_register(0xd1ff982a, "sceKernelStopModule", h_ok);
     sr_hle_register(0x2e0911aa, "sceKernelUnloadModule", h_UnloadModule);
+    sr_hle_register(0xd675ebb8, "sceKernelSelfStopUnloadModule", h_SelfStopUnloadModule);
+    sr_hle_register(0x2c34e053, "sceKernelReleaseWaitThread", h_ReleaseWaitThread);
     sr_hle_register(0x8f2df740, "sceKernelStopUnloadSelfModuleWithStatus", h_ok);
+    /* sceUsb (offline / no USB cable connected). */
+    sr_hle_register(0xae5de6af, "sceUsbStart", h_ok);
+    sr_hle_register(0xc2464fa0, "sceUsbStop", h_ok);
+    sr_hle_register(0x586db82c, "sceUsbActivate", h_ok);
+    sr_hle_register(0xc572a9c8, "sceUsbDeactivate", h_ok);
     sr_hle_register(0xf919f628, "SysMemUserForUser_f919f628", h_F919F628);
     /* IoFileMgrForUser: file IO from the ISO. */
     sr_hle_register(0x109f50bc, "sceIoOpen", h_IoOpen);
@@ -5282,6 +5304,7 @@ void sr_hle_init(void) {
     sr_hle_register(0xe2d56b2d, "sceAudioOutputPanned", h_AudioOutputPannedBlocking);
     sr_hle_register(0x95fd0c2d, "sceAudioChangeChannelConfig", h_ok);
     sr_hle_register(0xb011922f, "sceAudioGetChannelRestLength", h_AudioRestLen);
+    sr_hle_register(0xe9d97901, "sceAudioGetChannelRestLen", h_AudioRestLen);
     sr_hle_register(0xb7e1d8e7, "sceAudioChangeChannelVolume", h_ok);
     sr_hle_register(0xcb2e439e, "sceAudioSetChannelDataLen", h_AudioSetChannelDataLen);
     sr_hle_register(0x01562ba3, "sceAudioOutput2Reserve", h_AudioOutput2Reserve);
@@ -5421,6 +5444,8 @@ void sr_syscall_lib(CpuState *s, const char *library, uint32_t nid) {
             return;
         }
     }
+    sr_checkpoint_note_nid(
+        library, nid, e ? e->name : sr_nid_name(nid), e != NULL);
     if (!e) {
         /* Permissive mode (SR_PERMISSIVE): unimplemented NIDs log once and return 0 instead of
          * trapping the thread. This is for bring-up exploration -- it lets audio/video (sceMpeg,
@@ -5449,10 +5474,16 @@ void sr_syscall_lib(CpuState *s, const char *library, uint32_t nid) {
                     library && library[0] ? "/" : "",
                     nid, nm ? nm : "unknown", sched_current_uid(), nid, nm ? nm : "sceUnknown");
         }
+        sr_checkpoint_note_failure("unimplemented_hle");
         sr_hit_hle = 1;
         /* Under the fiber scheduler, longjmp across fibers is invalid; stop the process cleanly
          * after flushing the trace. The plain driver (no scheduler) keeps the longjmp boundary. */
-        if (sr_sched_on) { sr_trace_close(); fflush(stderr); _Exit(7); }
+        if (sr_sched_on) {
+            sr_checkpoint_write(s_present_count, 7);
+            sr_trace_close();
+            fflush(stderr);
+            _Exit(7);
+        }
         longjmp(g_hle_jmp, 1);
     }
     if (getenv("SR_SYSLOG")) {
