@@ -29,6 +29,7 @@
 #include "recomp.h"
 #include "settings_path.h"
 #include "startup_check.h"
+#include "widescreen.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -272,6 +273,7 @@ static void set_environment(const char *name, const char *value) {
  *   --texrep-allow-vram  also key/replace VRAM-sourced textures (SR_TEXREP_ALLOW_VRAM=1)
  *   --post-chain <list>  comma-separated Vulkan post-processing passes (SR_POST_CHAIN)
  *   --post-shader-dir <d> directory searched first for custom post *.spv shaders (SR_POST_SHADER_DIR)
+ *   --aspect <mode>      aspect ratio: native|16:9|16:10|21:9|4:3|stretch (SR_ASPECT_MODE)
  *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
@@ -293,7 +295,8 @@ static int take_player_options(
                           strcmp(name, "--texdump") == 0 ||
                           strcmp(name, "--texpack") == 0 ||
                           strcmp(name, "--post-chain") == 0 ||
-                          strcmp(name, "--post-shader-dir") == 0;
+                          strcmp(name, "--post-shader-dir") == 0 ||
+                          strcmp(name, "--aspect") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -347,6 +350,15 @@ static int take_player_options(
                 set_environment("SR_POST_CHAIN", value);
             } else if (strcmp(name, "--post-shader-dir") == 0) {
                 set_environment("SR_POST_SHADER_DIR", value);
+            } else if (strcmp(name, "--aspect") == 0) {
+                if (sr_graphics_aspect_from_name(value) < 0) {
+                    fprintf(stderr,
+                            "invalid --aspect value '%s' "
+                            "(expected native|16:9|16:10|21:9|4:3|stretch)\n",
+                            value);
+                    return -1;
+                }
+                set_environment("SR_ASPECT_MODE", value);
             }
             continue;
         }
@@ -426,6 +438,7 @@ int main(int argc, char **argv) {
     if (argc < 0) return 2;
     sr_checkpoint_init();
     sr_texrep_init();
+    sr_widescreen_init();
     if (headless && strcmp(renderer, "vk") != 0 && !getenv("SDL_VIDEODRIVER")) {
         set_environment("SDL_VIDEODRIVER", "dummy");
     }

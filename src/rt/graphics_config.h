@@ -46,6 +46,7 @@ enum SrGraphicsAspectMode {
     SR_GRAPHICS_ASPECT_NATIVE,
     SR_GRAPHICS_ASPECT_16_9,
     SR_GRAPHICS_ASPECT_16_10,
+    SR_GRAPHICS_ASPECT_21_9,
     SR_GRAPHICS_ASPECT_4_3,
     SR_GRAPHICS_ASPECT_STRETCH,
 };
@@ -120,6 +121,8 @@ const char *sr_graphics_quality_name(int quality_mode);
 const char *sr_graphics_auto_profile_name(int profile);
 const char *sr_graphics_anti_aliasing_name(int anti_aliasing);
 const char *sr_graphics_aspect_name(int aspect_mode);
+int sr_graphics_aspect_from_name(const char *name);
+int sr_graphics_effective_aspect(void);
 const char *sr_graphics_ui_scale_mode_name(int ui_scale_mode);
 const char *sr_graphics_input_mode_name(int input_mode);
 int sr_graphics_config_set_live(

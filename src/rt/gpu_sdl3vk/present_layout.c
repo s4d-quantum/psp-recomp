@@ -31,6 +31,10 @@ int sr_vk_present_rect_aspect(
         ratio_w = 16u;
         ratio_h = 10u;
         break;
+    case SR_GRAPHICS_ASPECT_21_9:
+        ratio_w = 21u;
+        ratio_h = 9u;
+        break;
     case SR_GRAPHICS_ASPECT_4_3:
         ratio_w = 4u;
         ratio_h = 3u;

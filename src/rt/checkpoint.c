@@ -8,6 +8,7 @@
 #include "platform.h"
 #include "recomp.h"
 #include "texrep.h"
+#include "widescreen.h"
 
 #include "../../third_party/ppsspp_savedata/SHA1.h"
 
@@ -27,6 +28,11 @@
 #define CKPT_PROBE_CELL 16
 #define CKPT_PROBE_GW (CKPT_FB_W / CKPT_PROBE_CELL)
 #define CKPT_PROBE_GH ((CKPT_FB_H + CKPT_PROBE_CELL - 1) / CKPT_PROBE_CELL)
+/* Vertical edge strips for Hor+ pop-in / void telemetry (4 left, 4 right). */
+#define CKPT_EDGE_STRIP_W 12
+#define CKPT_EDGE_STRIP_COUNT 4
+#define CKPT_EDGE_STRIP_PIXELS (CKPT_EDGE_STRIP_W * CKPT_FB_H)
+#define CKPT_EDGE_CENTER_PIXELS ((CKPT_FB_W - 2 * CKPT_EDGE_STRIP_W * CKPT_EDGE_STRIP_COUNT) * CKPT_FB_H)
 
 typedef struct StateRamSpec {
     uint32_t addr;
@@ -58,6 +64,10 @@ typedef struct CkptFrameEntry {
     uint32_t magenta_pixels;
     int magenta_bbox[4]; /* x0, y0, x1, y1 (exclusive); valid when magenta_pixels > 0 */
     uint16_t magenta_grid[CKPT_PROBE_GW * CKPT_PROBE_GH];
+    uint32_t strip_nonblack[CKPT_EDGE_STRIP_COUNT * 2];
+    uint64_t strip_luma_sum[CKPT_EDGE_STRIP_COUNT * 2];
+    uint32_t center_nonblack;
+    uint64_t center_luma_sum;
     int state_ram_valid[CKPT_STATE_RAM_COUNT];
     uint8_t state_ram_bytes[CKPT_STATE_RAM_COUNT][64];
 } CkptFrameEntry;
@@ -276,6 +286,7 @@ void sr_checkpoint_init(void) {
     if (json_path && json_path[0]) {
         snprintf(s_json_path, sizeof(s_json_path), "%s", json_path);
         s_active = 1;
+        sr_widescreen_set_telemetry_active(1);
     }
 
     const char *gpu = getenv("SR_GPU");
@@ -423,7 +434,26 @@ void sr_checkpoint_on_present(
 
             uint32_t max_c = r > g ? r : g;
             if (b > max_c) max_c = b;
-            if (max_c > 8u) nonblack++;
+            int is_nonblack = (max_c > 8u);
+            if (is_nonblack) nonblack++;
+
+            {
+                /* ITU-R BT.601 integer luma approximation: (77*R + 150*G + 29*B) >> 8 */
+                uint32_t luma = (77u * r + 150u * g + 29u * b) >> 8;
+                if (x < CKPT_EDGE_STRIP_W * CKPT_EDGE_STRIP_COUNT) {
+                    int sidx = x / CKPT_EDGE_STRIP_W;
+                    if (is_nonblack) entry->strip_nonblack[sidx]++;
+                    entry->strip_luma_sum[sidx] += luma;
+                } else if (x >= CKPT_FB_W - CKPT_EDGE_STRIP_W * CKPT_EDGE_STRIP_COUNT) {
+                    int sidx = CKPT_EDGE_STRIP_COUNT +
+                        (x - (CKPT_FB_W - CKPT_EDGE_STRIP_W * CKPT_EDGE_STRIP_COUNT)) / CKPT_EDGE_STRIP_W;
+                    if (is_nonblack) entry->strip_nonblack[sidx]++;
+                    entry->strip_luma_sum[sidx] += luma;
+                } else {
+                    if (is_nonblack) entry->center_nonblack++;
+                    entry->center_luma_sum += luma;
+                }
+            }
 
             /* Magenta-dominant (survives white modulation and mild blending). */
             {
@@ -673,6 +703,28 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
             }
         }
         fputs("],\n", f);
+        fputs("      \"edge_strips\": {\n", f);
+        fprintf(f, "        \"strip_width\": %d,\n", CKPT_EDGE_STRIP_W);
+        fprintf(f, "        \"strip_pixels\": %d,\n", CKPT_EDGE_STRIP_PIXELS);
+        fputs("        \"left\": [", f);
+        for (int s = 0; s < CKPT_EDGE_STRIP_COUNT; s++) {
+            double ml = (double)e->strip_luma_sum[s] / (double)CKPT_EDGE_STRIP_PIXELS;
+            fprintf(f, "%s{\"nonblack\": %u, \"mean_luma\": %.3f}",
+                    s ? ", " : "", e->strip_nonblack[s], ml);
+        }
+        fputs("],\n", f);
+        fputs("        \"right\": [", f);
+        for (int s = 0; s < CKPT_EDGE_STRIP_COUNT; s++) {
+            int idx = CKPT_EDGE_STRIP_COUNT + s;
+            double ml = (double)e->strip_luma_sum[idx] / (double)CKPT_EDGE_STRIP_PIXELS;
+            fprintf(f, "%s{\"nonblack\": %u, \"mean_luma\": %.3f}",
+                    s ? ", " : "", e->strip_nonblack[idx], ml);
+        }
+        fputs("],\n", f);
+        fprintf(f, "        \"center_nonblack\": %u,\n", e->center_nonblack);
+        fprintf(f, "        \"center_mean_luma\": %.3f\n",
+                (double)e->center_luma_sum / (double)CKPT_EDGE_CENTER_PIXELS);
+        fputs("      },\n", f);
         fputs("      \"state_ram\": {\n", f);
         int wrote_ram = 0;
         for (size_t j = 0; j < CKPT_STATE_RAM_COUNT; j++) {
@@ -786,6 +838,37 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
             (i + 1 < mod_fb_count) ? "," : "");
     }
     fputs("  },\n", f);
+
+    /* widescreen */
+    {
+        SrWidescreenStats ws;
+        sr_widescreen_get_stats(&ws);
+        fputs("  \"widescreen\": {\n", f);
+        fputs("    \"requested_aspect\": ", f);
+        write_json_str(f, sr_widescreen_aspect_name(ws.requested_aspect));
+        fputs(",\n", f);
+        fputs("    \"effective_aspect\": ", f);
+        write_json_str(f, sr_widescreen_aspect_name(ws.effective_aspect));
+        fputs(",\n", f);
+        fprintf(f, "    \"hor_plus_active\": %s,\n", ws.hor_plus_active ? "true" : "false");
+        fputs("    \"stage\": ", f);
+        if (ws.stage[0]) write_json_str(f, ws.stage);
+        else fputs("null", f);
+        fputs(",\n", f);
+        fputs("    \"stage_policy\": ", f);
+        write_json_str(f, sr_widescreen_policy_name(ws.stage_policy));
+        fputs(",\n", f);
+        fprintf(f, "    \"target_aspect\": %.6f,\n", (double)ws.target_aspect);
+        fprintf(f, "    \"hor_plus_sx\": %.6f,\n", (double)ws.hor_plus_sx);
+        fprintf(f, "    \"proj_calls\": %llu,\n", (unsigned long long)ws.proj_calls);
+        fprintf(f, "    \"proj_patched_calls\": %llu,\n", (unsigned long long)ws.proj_patched_calls);
+        fprintf(f, "    \"last_proj_m00\": %.6f,\n", (double)ws.last_proj_m00);
+        fprintf(f, "    \"last_proj_m11\": %.6f,\n", (double)ws.last_proj_m11);
+        fprintf(f, "    \"last_aspect_ratio\": %.6f,\n", (double)ws.last_aspect_ratio);
+        fprintf(f, "    \"cull_aabb_calls\": %llu,\n", (unsigned long long)ws.cull_aabb_calls);
+        fprintf(f, "    \"cull_mismatched_proj\": %llu\n", (unsigned long long)ws.cull_mismatched_proj);
+        fputs("  },\n", f);
+    }
 
     /* failures */
     fputs("  \"failures\": {\n", f);

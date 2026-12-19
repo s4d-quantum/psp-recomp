@@ -371,7 +371,7 @@ int sr_vk_imgui_build_frame(
         // 2. Display & Aspect
         if (ImGui::CollapsingHeader("Display & Aspect", ImGuiTreeNodeFlags_DefaultOpen)) {
             static const char *kAspectLabels[] = {
-                "Native (480x272)", "16:9", "16:10", "4:3", "Stretch"
+                "Native (480x272)", "16:9", "16:10", "21:9", "4:3", "Stretch"
             };
             if (ImGui::Combo(
                     "Aspect Ratio", &state->draft.aspect_mode,

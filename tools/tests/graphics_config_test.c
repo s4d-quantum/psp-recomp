@@ -480,8 +480,16 @@ int main(void) {
 
         sr_graphics_config_defaults(&parsed);
         check_true(
+            "parse valid 21:9 aspect_mode",
+            sr_graphics_config_parse(&parsed, "aspect_mode = 21:9\n", error, sizeof(error)));
+        check_u32("parsed aspect 21:9", (uint32_t)parsed.aspect_mode, SR_GRAPHICS_ASPECT_21_9);
+        check_u32(
+            "aspect_from_name 21:9",
+            (uint32_t)sr_graphics_aspect_from_name("21:9"),
+            SR_GRAPHICS_ASPECT_21_9);
+        check_true(
             "reject invalid aspect_mode",
-            !sr_graphics_config_parse(&parsed, "aspect_mode = 21:9\n", error, sizeof(error)));
+            !sr_graphics_config_parse(&parsed, "aspect_mode = 32:9\n", error, sizeof(error)));
         check_true(
             "reject low ui_scale",
             !sr_graphics_config_parse(&parsed, "ui_scale = 0.25\n", error, sizeof(error)));
@@ -509,6 +517,16 @@ int main(void) {
         check_true(
             "set_live rejects invalid config",
             !sr_graphics_config_set_live(&parsed, error, sizeof(error)));
+        check_true(
+            "set SR_ASPECT_MODE env",
+            sr_test_set_env("SR_ASPECT_MODE", "21:9"));
+        check_u32(
+            "live override beats SR_ASPECT_MODE",
+            (uint32_t)sr_graphics_effective_aspect(),
+            SR_GRAPHICS_ASPECT_4_3);
+        check_true(
+            "clear SR_ASPECT_MODE env",
+            sr_test_set_env("SR_ASPECT_MODE", NULL));
     }
     check_true(
         "set scale override",

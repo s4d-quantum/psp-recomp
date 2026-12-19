@@ -31,6 +31,7 @@
 #include "../platform.h"
 #include "../recomp.h"
 #include "../settings_overlay_state.h"
+#include "../widescreen.h"
 #include "../window_mode.h"
 
 #include <SDL3/SDL.h>
@@ -444,6 +445,7 @@ static int create_swapchain(void) {
 
     s_swap_n = 8;
     VK_TRY(vkGetSwapchainImagesKHR(s_dev, s_swap, &s_swap_n, s_swap_img));
+    sr_widescreen_set_output_extent(s_swap_ext.width, s_swap_ext.height);
     if (sr_vk_imgui_is_initialized()) {
         if (!sr_vk_imgui_rebuild_swapchain(
                 s_swap_fmt, s_swap_ext, s_swap_img, s_swap_n)) {
@@ -1535,8 +1537,10 @@ static int present_common(
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         SrVkPresentRect rect;
-        const SrGraphicsConfig *cfg = sr_graphics_config_get();
-        int aspect_mode = cfg ? cfg->aspect_mode : SR_GRAPHICS_ASPECT_NATIVE;
+        sr_widescreen_set_output_extent(s_swap_ext.width, s_swap_ext.height);
+        int requested_aspect = sr_graphics_effective_aspect();
+        int aspect_mode = sr_widescreen_effective_present_aspect(
+            requested_aspect, s_swap_ext.width, s_swap_ext.height);
         if (!sr_vk_present_rect_aspect(
                 s_swap_ext.width, s_swap_ext.height, aspect_mode, &rect)) {
             fprintf(stderr, "sdl3vk: invalid swapchain extent\n");

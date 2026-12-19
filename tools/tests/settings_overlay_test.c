@@ -156,6 +156,16 @@ static void test_present_rect_aspect(void) {
     check_u32("16:10 h", rect.height, 1080);
     check_u32("16:10 x", rect.x, 96);
 
+    check_true("21:9 2560x1080", sr_vk_present_rect_aspect(2560, 1080, SR_GRAPHICS_ASPECT_21_9, &rect));
+    check_u32("21:9 uw w", rect.width, 2520);
+    check_u32("21:9 uw h", rect.height, 1080);
+    check_u32("21:9 uw x", rect.x, 20);
+
+    check_true("21:9 1920x1080", sr_vk_present_rect_aspect(1920, 1080, SR_GRAPHICS_ASPECT_21_9, &rect));
+    check_u32("21:9 lb w", rect.width, 1920);
+    check_u32("21:9 lb h", rect.height, 822);
+    check_u32("21:9 lb y", rect.y, 129);
+
     check_true("4:3 1920x1080", sr_vk_present_rect_aspect(1920, 1080, SR_GRAPHICS_ASPECT_4_3, &rect));
     check_u32("4:3 w", rect.width, 1440);
     check_u32("4:3 h", rect.height, 1080);

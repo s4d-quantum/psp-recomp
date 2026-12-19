@@ -16,6 +16,7 @@ static SrGraphicsConfig s_config;
 static char s_config_path[1024];
 static int s_initialized;
 static int s_first_run;
+static int s_live_aspect_override;
 
 static int text_equal(const char *left, const char *right) {
     while (*left && *right) {
@@ -107,12 +108,18 @@ static int quality_from_name(const char *name) {
 }
 
 static int aspect_from_name(const char *name) {
+    if (!name || !name[0]) return -1;
     if (text_equal(name, "native")) return SR_GRAPHICS_ASPECT_NATIVE;
     if (text_equal(name, "16:9")) return SR_GRAPHICS_ASPECT_16_9;
     if (text_equal(name, "16:10")) return SR_GRAPHICS_ASPECT_16_10;
+    if (text_equal(name, "21:9")) return SR_GRAPHICS_ASPECT_21_9;
     if (text_equal(name, "4:3")) return SR_GRAPHICS_ASPECT_4_3;
     if (text_equal(name, "stretch")) return SR_GRAPHICS_ASPECT_STRETCH;
     return -1;
+}
+
+int sr_graphics_aspect_from_name(const char *name) {
+    return aspect_from_name(name);
 }
 
 static int ui_scale_mode_from_name(const char *name) {
@@ -193,6 +200,7 @@ const char *sr_graphics_aspect_name(int aspect_mode) {
         case SR_GRAPHICS_ASPECT_NATIVE: return "native";
         case SR_GRAPHICS_ASPECT_16_9: return "16:9";
         case SR_GRAPHICS_ASPECT_16_10: return "16:10";
+        case SR_GRAPHICS_ASPECT_21_9: return "21:9";
         case SR_GRAPHICS_ASPECT_4_3: return "4:3";
         case SR_GRAPHICS_ASPECT_STRETCH: return "stretch";
         default: return NULL;
@@ -533,7 +541,7 @@ int sr_graphics_config_parse(
             if (aspect_mode < 0) {
                 set_error(
                     error, error_size, line_number,
-                    "expected native, 16:9, 16:10, 4:3, or stretch", value);
+                    "expected native, 16:9, 16:10, 21:9, 4:3, or stretch", value);
                 return 0;
             }
             if (seen & setting) {
@@ -653,9 +661,13 @@ int sr_graphics_config_init(void) {
     SrGraphicsConfig parsed;
 
     if (s_initialized) return 1;
+    s_live_aspect_override = 0;
     sr_graphics_config_defaults(&s_config);
     override = getenv("SR_GRAPHICS_CONFIG");
     if (override && strcmp(override, "0") == 0) {
+        const char *aspect_env = getenv("SR_ASPECT_MODE");
+        int env_aspect = aspect_from_name(aspect_env);
+        if (env_aspect >= 0) s_config.aspect_mode = env_aspect;
         s_config_path[0] = 0;
         s_first_run = 0;
         s_initialized = 1;
@@ -686,6 +698,11 @@ int sr_graphics_config_init(void) {
                 s_config_path, strerror(errno));
             return 0;
         }
+        {
+            const char *aspect_env = getenv("SR_ASPECT_MODE");
+            int env_aspect = aspect_from_name(aspect_env);
+            if (env_aspect >= 0) s_config.aspect_mode = env_aspect;
+        }
         s_first_run = 1;
         s_initialized = 1;
         fprintf(
@@ -711,6 +728,11 @@ int sr_graphics_config_init(void) {
     }
     free(text);
     s_config = parsed;
+    {
+        const char *aspect_env = getenv("SR_ASPECT_MODE");
+        int env_aspect = aspect_from_name(aspect_env);
+        if (env_aspect >= 0) s_config.aspect_mode = env_aspect;
+    }
     s_first_run = 0;
     s_initialized = 1;
     fprintf(
@@ -787,7 +809,21 @@ int sr_graphics_config_set_live(
     if (!validate_config(config, error, error_size))
         return 0;
     s_config = *config;
+    s_live_aspect_override = 1;
     return 1;
+}
+
+int sr_graphics_effective_aspect(void) {
+    if (s_initialized && s_live_aspect_override)
+        return s_config.aspect_mode;
+    {
+        const char *env_override = getenv("SR_ASPECT_MODE");
+        int parsed = aspect_from_name(env_override);
+        if (parsed >= 0) return parsed;
+    }
+    if (s_initialized)
+        return s_config.aspect_mode;
+    return SR_GRAPHICS_ASPECT_NATIVE;
 }
 
 int sr_graphics_config_save(
