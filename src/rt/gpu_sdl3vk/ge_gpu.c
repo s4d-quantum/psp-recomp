@@ -2291,14 +2291,14 @@ static void tex_release(VkImage *img, VkDeviceMemory *mem, VkImageView *view, Vk
     *mem = VK_NULL_HANDLE;
 }
 
-static int tex_create(
-    int w, int h, int linear, int clamp_u, int clamp_v,
+static int tex_create_fmt(
+    int w, int h, VkFormat fmt, int linear, int clamp_u, int clamp_v,
     VkImage *img, VkDeviceMemory *mem,
     VkImageView *view, VkSampler *smp) {
-    if (!make_image((uint32_t)w, (uint32_t)h, VK_FORMAT_R8G8B8A8_UNORM,
+    if (!make_image((uint32_t)w, (uint32_t)h, fmt,
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, img, mem))
         goto fail;
-    if (!make_view(*img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, view)) goto fail;
+    if (!make_view(*img, fmt, VK_IMAGE_ASPECT_COLOR_BIT, view)) goto fail;
     VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     sci.magFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     sci.minFilter = sci.magFilter;
@@ -2315,6 +2315,14 @@ static int tex_create(
 fail:
     tex_release(img, mem, view, smp);
     return 0;
+}
+
+static int tex_create(
+    int w, int h, int linear, int clamp_u, int clamp_v,
+    VkImage *img, VkDeviceMemory *mem,
+    VkImageView *view, VkSampler *smp) {
+    return tex_create_fmt(w, h, VK_FORMAT_R8G8B8A8_UNORM, linear, clamp_u, clamp_v,
+                          img, mem, view, smp);
 }
 
 static int tex_make(
@@ -2396,15 +2404,31 @@ fail:
 static int s_texrep_bound;
 /* Texel rectangle the bound replacement covers (its key's reach-bounded size, P1.2-T9). */
 static uint32_t s_texrep_key_w, s_texrep_key_h;
+/* Per-SrTexRepBcFormat optimal-tiling support queried in gegpu_init. */
+static int s_bc_fmt_supported[4];
+
+static VkFormat texrep_bc_vk_format(SrTexRepBcFormat fmt) {
+    switch (fmt) {
+        case SR_TEXREP_BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        case SR_TEXREP_BC3: return VK_FORMAT_BC3_UNORM_BLOCK;
+        case SR_TEXREP_BC7: return VK_FORMAT_BC7_UNORM_BLOCK;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static size_t texrep_bc_expected_bytes(SrTexRepBcFormat fmt, uint32_t w, uint32_t h) {
+    size_t bsize = (fmt == SR_TEXREP_BC1) ? 8u : 16u;
+    return (size_t)((w + 3u) / 4u) * (size_t)((h + 3u) / 4u) * bsize;
+}
 
 /* Replacement images can exceed the shared staging buffer, so they use a one-shot buffer. */
-static int tex_upload_replacement(VkImage img, const uint32_t *px, uint32_t w, uint32_t h) {
-    VkDeviceSize bytes = (VkDeviceSize)w * h * 4u;
+static int tex_upload_replacement_bytes(
+    VkImage img, const void *data, VkDeviceSize bytes, uint32_t w, uint32_t h) {
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void *map = NULL;
     if (!make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buf, &mem, &map)) return 0;
-    memcpy(map, px, (size_t)bytes);
+    memcpy(map, data, (size_t)bytes);
     int ok = 0;
     if (cmd_begin()) {
         VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2430,13 +2454,30 @@ static int tex_upload_replacement(VkImage img, const uint32_t *px, uint32_t w, u
 
 static VkDescriptorSet tex_get_replacement(
     const SrTexRepImage *rep, int linear, int clamp_u, int clamp_v) {
-    if (!rep->rgba || !rep->width || !rep->height ||
+    if (!rep || !rep->width || !rep->height ||
         rep->width > 8192u || rep->height > 8192u)
         return VK_NULL_HANDLE;
+    int use_bc = 0;
+    VkFormat vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    const void *upload_data = rep->rgba;
+    VkDeviceSize upload_bytes = (VkDeviceSize)rep->width * rep->height * 4u;
+    if (rep->bc_data &&
+        rep->bc_format > SR_TEXREP_BC_NONE && rep->bc_format <= SR_TEXREP_BC7 &&
+        s_bc_fmt_supported[rep->bc_format] &&
+        (rep->width % 4u) == 0 && (rep->height % 4u) == 0) {
+        size_t expected = texrep_bc_expected_bytes(rep->bc_format, rep->width, rep->height);
+        if (rep->bc_size >= expected) {
+            vk_fmt = texrep_bc_vk_format(rep->bc_format);
+            upload_data = rep->bc_data;
+            upload_bytes = (VkDeviceSize)expected;
+            use_bc = 1;
+        }
+    }
+    if (!upload_data) return VK_NULL_HANDLE;
     TexKey key;
     memset(&key, 0, sizeof(key));
     key.addr = 0xFFFFFFFFu;          /* never a guest address: replacement-only entries */
-    key.format = 0x7E000000u;
+    key.format = 0x7E000000u | (use_bc ? (uint32_t)rep->bc_format : 0u);
     key.width = rep->width;
     key.height = rep->height;
     key.linear = (uint32_t)linear;
@@ -2461,11 +2502,11 @@ static VkDescriptorSet tex_get_replacement(
     e->hash = rep->id;
     e->w = (int)rep->width;
     e->h = (int)rep->height;
-    if (!tex_create(e->w, e->h, linear, clamp_u, clamp_v,
-                    &e->img, &e->mem, &e->view, &e->smp)) {
+    if (!tex_create_fmt(e->w, e->h, vk_fmt, linear, clamp_u, clamp_v,
+                        &e->img, &e->mem, &e->view, &e->smp)) {
         return VK_NULL_HANDLE;
     }
-    if (!tex_upload_replacement(e->img, rep->rgba, rep->width, rep->height)) {
+    if (!tex_upload_replacement_bytes(e->img, upload_data, upload_bytes, rep->width, rep->height)) {
         tex_release(&e->img, &e->mem, &e->view, &e->smp);
         return VK_NULL_HANDLE;
     }
@@ -2474,6 +2515,7 @@ static VkDescriptorSet tex_get_replacement(
         tex_release(&e->img, &e->mem, &e->view, &e->smp);
         return VK_NULL_HANDLE;
     }
+    if (use_bc) sr_texrep_note_bc_upload();
     e->pending = 1;
     e->lru = s_texlru++;
     s_cnt_texup++;
@@ -3733,6 +3775,26 @@ static int gegpu_init(void) {
     s_queue = (VkQueue)vi.queue;
     s_pipeline_cache = (VkPipelineCache)vi.pipeline_cache;
     {
+        memset(s_bc_fmt_supported, 0, sizeof(s_bc_fmt_supported));
+        int any_bc = 0;
+        if (vi.texture_compression_bc) {
+            const VkFormatFeatureFlags req =
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            for (int bf = SR_TEXREP_BC1; bf <= SR_TEXREP_BC7; bf++) {
+                VkFormatProperties fp;
+                vkGetPhysicalDeviceFormatProperties(
+                    s_pdev, texrep_bc_vk_format((SrTexRepBcFormat)bf), &fp);
+                if ((fp.optimalTilingFeatures & req) == req) {
+                    s_bc_fmt_supported[bf] = 1;
+                    any_bc = 1;
+                }
+            }
+        }
+        sr_texrep_set_prefer_bc(any_bc);
+    }
+    {
         const char *tnl = getenv("SR_GPU_TNL");
         const char *gpu_texture =
             getenv("SR_VULKAN_GPU_TEXTURE_DECODE");
@@ -4454,6 +4516,8 @@ static void gegpu_shutdown(void) {
     for (int i = 0; i < MAX_TGT; i++)
         target_destroy(&s_tgts[i]);
     s_cur = NULL;
+    sr_texrep_set_prefer_bc(0);
+    memset(s_bc_fmt_supported, 0, sizeof(s_bc_fmt_supported));
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *depth = &s_deps[i];
         if (depth->view)

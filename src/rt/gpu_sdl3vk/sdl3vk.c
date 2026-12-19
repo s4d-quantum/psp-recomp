@@ -56,6 +56,7 @@ static VkSurfaceKHR     s_surf;
 static VkPhysicalDevice s_pdev;
 static VkDevice         s_dev;
 static uint32_t         s_qfam;
+static int              s_bc_supported;
 static VkQueue          s_queue;
 static VkCommandPool    s_pool;
 static VkCommandBuffer  s_cmd;
@@ -558,6 +559,7 @@ int sdl3vk_init(const char *title) {
     s_host_readback_bytes = 0;
     s_timestamp_bits = 0;
     s_timestamp_period = 0.0f;
+    s_bc_supported = 0;
     s_smaa_enabled = 0;
     s_smaa_width = 0;
     s_smaa_height = 0;
@@ -762,7 +764,15 @@ int sdl3vk_init(const char *title) {
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = dev_ext_count;
     dci.ppEnabledExtensionNames = dev_ext;
+    VkPhysicalDeviceFeatures available_features;
+    vkGetPhysicalDeviceFeatures(s_pdev, &available_features);
     VkPhysicalDeviceFeatures enabled_features = {0};
+    int has_enabled_features = 0;
+    if (available_features.textureCompressionBC) {
+        enabled_features.textureCompressionBC = VK_TRUE;
+        s_bc_supported = 1;
+        has_enabled_features = 1;
+    }
     const char *tnl_validation =
         getenv("SR_GPU_TNL_VALIDATE");
     if (tnl_validation && tnl_validation[0] &&
@@ -776,9 +786,6 @@ int sdl3vk_init(const char *title) {
                 "SR_GPU_TNL=1\n");
             return 0;
         }
-        VkPhysicalDeviceFeatures available_features;
-        vkGetPhysicalDeviceFeatures(
-            s_pdev, &available_features);
         if (!available_features.vertexPipelineStoresAndAtomics) {
             fprintf(
                 stderr,
@@ -787,8 +794,9 @@ int sdl3vk_init(const char *title) {
             return 0;
         }
         enabled_features.vertexPipelineStoresAndAtomics = VK_TRUE;
-        dci.pEnabledFeatures = &enabled_features;
+        has_enabled_features = 1;
     }
+    dci.pEnabledFeatures = has_enabled_features ? &enabled_features : NULL;
     VK_TRY(vkCreateDevice(s_pdev, &dci, NULL, &s_dev));
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
     {
@@ -1060,6 +1068,7 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     out->pipeline_cache =
         (void *)s_pipeline_cache.handle;
     out->queue_family = s_qfam;
+    out->texture_compression_bc = (uint32_t)s_bc_supported;
     return 1;
 }
 
@@ -1535,6 +1544,7 @@ void sdl3vk_shutdown(void) {
     s_fbimg_mem = VK_NULL_HANDLE;
     s_staging = VK_NULL_HANDLE;
     s_staging_mem = VK_NULL_HANDLE;
+    s_bc_supported = 0;
     s_pad_present = 0;
     clear_input_state();
     SDL_Quit();

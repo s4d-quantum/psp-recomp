@@ -192,7 +192,8 @@ void ged3d12_shader_constants_build(
         }
         if (psp_sampler_enabled() &&
             (!texture ||
-             !(texture->flags & GE_D3D12_TEXTURE_UPSCALED)) &&
+             !(texture->flags &
+               (GE_D3D12_TEXTURE_UPSCALED | GE_D3D12_TEXTURE_REPLACEMENT))) &&
             (!texture || !texture->sampler.mip_enabled)) {
             flags |= GE_D3D12_SHADER_PSP_SAMPLER;
         }
@@ -231,10 +232,16 @@ void ged3d12_shader_constants_build(
     out->fog_color[0] = color_channel(state->fog_color, 0);
     out->fog_color[1] = color_channel(state->fog_color, 8);
     out->fog_color[2] = color_channel(state->fog_color, 16);
-    out->texture_size[0] =
-        state->tex_w > 0 ? (float)state->tex_w : 1.0f;
-    out->texture_size[1] =
-        state->tex_h > 0 ? (float)state->tex_h : 1.0f;
+    if (texture && (texture->flags & GE_D3D12_TEXTURE_REPLACEMENT) != 0) {
+        /* P1.2-T9: normalise UVs by the replaced texel rectangle, not the declared size. */
+        out->texture_size[0] = texture->width > 0 ? (float)texture->width : 1.0f;
+        out->texture_size[1] = texture->height > 0 ? (float)texture->height : 1.0f;
+    } else {
+        out->texture_size[0] =
+            state->tex_w > 0 ? (float)state->tex_w : 1.0f;
+        out->texture_size[1] =
+            state->tex_h > 0 ? (float)state->tex_h : 1.0f;
+    }
     if (framebuffer_texture) {
         out->texture_size[2] = (float)texture->framebuffer.x;
         out->texture_size[3] = (float)texture->framebuffer.y;

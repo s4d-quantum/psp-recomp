@@ -49,6 +49,7 @@ typedef struct SrTexRepStats {
     uint64_t vram_skipped;
     uint64_t reach_growths;  /* a draw sampled beyond the known reach of its texture */
     uint64_t legacy_hits;    /* replacement found only under the full-size (pre-T9) key */
+    uint64_t bc_uploads;     /* replacements uploaded directly as BC1/BC3/BC7 blocks */
 } SrTexRepStats;
 
 /* Zero when neither --texdump nor --texpack is configured (zero hot-path cost). */
@@ -58,8 +59,11 @@ void sr_texrep_init(void);
 void sr_texrep_shutdown(void);
 void sr_texrep_flush_index(void);
 
-/* Enable/disable preferring raw BC blocks on load (set by Vulkan backend). */
+/* Enable/disable preferring raw BC blocks on load (set by GPU backends). */
 void sr_texrep_set_prefer_bc(int prefer_bc);
+
+/* Record a direct compressed BC1/BC3/BC7 GPU upload for telemetry. */
+void sr_texrep_note_bc_upload(void);
 
 /* Format name helper matching canonical key naming ("5650", "t4", "t8", ...). */
 const char *sr_texrep_fmt_name(uint32_t fmt);

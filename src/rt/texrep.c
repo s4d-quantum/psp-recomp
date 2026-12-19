@@ -1331,6 +1331,10 @@ void sr_texrep_set_prefer_bc(int prefer_bc) {
     s_prefer_bc = prefer_bc ? 1 : 0;
 }
 
+void sr_texrep_note_bc_upload(void) {
+    s_stats.bc_uploads++;
+}
+
 void sr_texrep_get_stats(SrTexRepStats *out) {
     if (!out) return;
     *out = s_stats;
@@ -1433,6 +1437,7 @@ int sr_texrep_register_file_for_test(const SrTexRepKey *key, const char *path) {
 
 void sr_texrep_reset_for_test(void) {
     texrep_free_all();
+    s_prefer_bc = 0;
     s_initialized = 0;
 }
 

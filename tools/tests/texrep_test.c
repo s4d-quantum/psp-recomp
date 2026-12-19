@@ -715,6 +715,158 @@ static void test_reach_pack_and_dump(const char *root) {
     sr_texrep_reset_for_test();
 }
 
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void write_u64_le(uint8_t *p, uint64_t v) {
+    write_u32_le(p, (uint32_t)v);
+    write_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static int write_dds_bc_file(const char *path, SrTexRepBcFormat fmt, const uint8_t *blk, size_t bsz) {
+    uint8_t hdr[148];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "DDS ", 4);
+    write_u32_le(hdr + 4, 124u);
+    write_u32_le(hdr + 12, 4u); /* height */
+    write_u32_le(hdr + 16, 4u); /* width */
+    write_u32_le(hdr + 80, 4u); /* DDPF_FOURCC */
+    size_t hdr_len = 128u;
+    if (fmt == SR_TEXREP_BC1) {
+        memcpy(hdr + 84, "DXT1", 4);
+    } else if (fmt == SR_TEXREP_BC3) {
+        memcpy(hdr + 84, "DXT5", 4);
+    } else {
+        memcpy(hdr + 84, "DX10", 4);
+        write_u32_le(hdr + 128, 98u); /* DXGI_FORMAT_BC7_UNORM */
+        write_u32_le(hdr + 132, 3u);  /* D3D10_RESOURCE_DIMENSION_TEXTURE2D */
+        write_u32_le(hdr + 140, 1u);  /* arraySize */
+        hdr_len = 148u;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(hdr, 1, hdr_len, f) == hdr_len && fwrite(blk, 1, bsz, f) == bsz;
+    fclose(f);
+    return ok;
+}
+
+#ifndef SR_HAVE_LIBKTX
+static int write_ktx2_bc_file(const char *path, SrTexRepBcFormat fmt, const uint8_t *blk, size_t bsz) {
+    static const uint8_t magic[12] = {
+        0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A };
+    uint32_t vkfmt = (fmt == SR_TEXREP_BC1) ? 133u
+                   : (fmt == SR_TEXREP_BC3) ? 137u
+                   : 145u;
+    uint8_t hdr[104];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, magic, 12);
+    write_u32_le(hdr + 12, vkfmt);
+    write_u32_le(hdr + 16, 1u);   /* typeSize */
+    write_u32_le(hdr + 20, 4u);   /* width */
+    write_u32_le(hdr + 24, 4u);   /* height */
+    write_u32_le(hdr + 36, 1u);   /* faceCount */
+    write_u32_le(hdr + 40, 1u);   /* levelCount */
+    write_u64_le(hdr + 80, 104u); /* level 0 offset */
+    write_u64_le(hdr + 88, bsz);  /* level 0 byteLength */
+    write_u64_le(hdr + 96, bsz);  /* uncompressedByteLength */
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr) && fwrite(blk, 1, bsz, f) == bsz;
+    fclose(f);
+    return ok;
+}
+#endif
+
+static void test_prefer_bc_and_stats(const char *root) {
+    static const uint8_t bc1_blk[8] = { 0x1F, 0xF8, 0x1F, 0xF8, 0, 0, 0, 0 }; /* magenta */
+    static const uint8_t bc3_blk[16] = {
+        0xFF, 0xFF, 0, 0, 0, 0, 0, 0,
+        0x1F, 0xF8, 0x1F, 0xF8, 0, 0, 0, 0
+    };
+    uint8_t bc7_blk[16];
+    memset(bc7_blk, 0xFF, sizeof(bc7_blk));
+    bc7_blk[0] = 0x40 | 0x80; /* mode 6 opaque white */
+
+    const struct {
+        SrTexRepBcFormat fmt;
+        const uint8_t *blk;
+        size_t bsz;
+        const char *tag;
+    } cases[3] = {
+        { SR_TEXREP_BC1, bc1_blk, sizeof(bc1_blk), "bc1" },
+        { SR_TEXREP_BC3, bc3_blk, sizeof(bc3_blk), "bc3" },
+        { SR_TEXREP_BC7, bc7_blk, sizeof(bc7_blk), "bc7" },
+    };
+
+    for (int i = 0; i < 3; i++) {
+        char pack[1100], path[1280], kstr[96];
+        snprintf(pack, sizeof(pack), "%s/pack_dds_%s", root, cases[i].tag);
+        CHECK(test_mkdir(pack) == 0);
+        bind_rgba_texture(4, 4, 4);
+        fill_texture(4, 4, 4, 0x7100u + (uint32_t)i);
+        SrTexRepKey key;
+        CHECK(sr_texrep_compute_key(&s_ge, &key));
+        CHECK(sr_texrep_format_key(&key, kstr, sizeof(kstr)));
+        snprintf(path, sizeof(path), "%s/%s.dds", pack, kstr);
+        CHECK(write_dds_bc_file(path, cases[i].fmt, cases[i].blk, cases[i].bsz));
+
+        sr_texrep_set_prefer_bc(1);
+        CHECK(sr_texrep_configure_for_test(NULL, pack, 0));
+        const SrTexRepImage *img = sr_texrep_resolve(&s_ge, 1);
+        CHECK(img != NULL);
+        if (img) {
+            CHECK(img->bc_data != NULL);
+            CHECK(img->bc_format == cases[i].fmt);
+            CHECK(img->bc_size == cases[i].bsz);
+        }
+        SrTexRepStats st;
+        sr_texrep_note_bc_upload();
+        sr_texrep_get_stats(&st);
+        CHECK(st.bc_uploads == 1);
+        sr_texrep_reset_for_test();
+        sr_texrep_get_stats(&st);
+        CHECK(st.bc_uploads == 0);
+
+        /* Non-alpha original format (5650): strip_alpha drops raw BC payload. */
+        s_ge.tex_fmt = 0;
+        CHECK(sr_texrep_compute_key(&s_ge, &key));
+        CHECK(key.orig_has_alpha == 0);
+        CHECK(sr_texrep_format_key(&key, kstr, sizeof(kstr)));
+        snprintf(path, sizeof(path), "%s/%s.dds", pack, kstr);
+        CHECK(write_dds_bc_file(path, cases[i].fmt, cases[i].blk, cases[i].bsz));
+        sr_texrep_set_prefer_bc(1);
+        CHECK(sr_texrep_configure_for_test(NULL, pack, 0));
+        img = sr_texrep_resolve(&s_ge, 1);
+        CHECK(img != NULL && img->bc_data == NULL && img->bc_format == SR_TEXREP_BC_NONE);
+        sr_texrep_reset_for_test();
+
+#ifndef SR_HAVE_LIBKTX
+        snprintf(pack, sizeof(pack), "%s/pack_ktx2_%s", root, cases[i].tag);
+        CHECK(test_mkdir(pack) == 0);
+        bind_rgba_texture(4, 4, 4);
+        fill_texture(4, 4, 4, 0x7200u + (uint32_t)i);
+        CHECK(sr_texrep_compute_key(&s_ge, &key));
+        CHECK(sr_texrep_format_key(&key, kstr, sizeof(kstr)));
+        snprintf(path, sizeof(path), "%s/%s.ktx2", pack, kstr);
+        CHECK(write_ktx2_bc_file(path, cases[i].fmt, cases[i].blk, cases[i].bsz));
+        sr_texrep_set_prefer_bc(1);
+        CHECK(sr_texrep_configure_for_test(NULL, pack, 0));
+        img = sr_texrep_resolve(&s_ge, 1);
+        CHECK(img != NULL);
+        if (img) {
+            CHECK(img->bc_data != NULL);
+            CHECK(img->bc_format == cases[i].fmt);
+            CHECK(img->bc_size == cases[i].bsz);
+        }
+        sr_texrep_reset_for_test();
+#endif
+    }
+}
+
 int main(void) {
     g_mem = (uint8_t *)calloc(1, TEST_RAM_BYTES);
     if (!g_mem) return 2;
@@ -734,6 +886,7 @@ int main(void) {
     test_priority_and_manifest(root);
     test_reach_keys(root);
     test_reach_pack_and_dump(root);
+    test_prefer_bc_and_stats(root);
 
     free(g_mem);
     if (s_failures) {

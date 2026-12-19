@@ -51,6 +51,7 @@ typedef struct Sdl3VkInfo {
     void    *instance, *physical, *device, *queue;
     void    *pipeline_cache;
     uint32_t queue_family;
+    uint32_t texture_compression_bc;
 } Sdl3VkInfo;
 int sdl3vk_get_vk(Sdl3VkInfo *out);
 

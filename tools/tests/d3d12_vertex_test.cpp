@@ -473,6 +473,29 @@ static void test_shader_constants(void) {
         (uint32_t)constants.scissor[3], 604);
     s_render_scale = 1;
 
+    GeD3D12TextureBinding rep_texture = {};
+    rep_texture.handle = 1;
+    rep_texture.framebuffer.handle = GE_D3D12_FRAMEBUFFER_HANDLE_NONE;
+    rep_texture.clut_handle = GE_D3D12_CLUT_HANDLE_NONE;
+    rep_texture.width = 112;
+    rep_texture.height = 72;
+    rep_texture.flags = GE_D3D12_TEXTURE_REPLACEMENT;
+    GeState rep_state = state;
+    rep_state.tex_w = 128;
+    rep_state.tex_h = 128;
+    GeD3D12ShaderConstants rep_constants = {};
+    ged3d12_shader_constants_build(
+        &rep_state, 0, 1, 0, &rep_texture, &rep_constants);
+    check_u32(
+        "replacement texture PSP sampler",
+        ((uint32_t)rep_constants.config[0] >> 8) &
+            GE_D3D12_SHADER_PSP_SAMPLER,
+        0);
+    check_float("replacement texture key width", rep_constants.texture_size[0], 112.0f);
+    check_float("replacement texture key height", rep_constants.texture_size[1], 72.0f);
+    check_float("replacement texture offset x", rep_constants.texture_size[2], 0.0f);
+    check_float("replacement texture offset y", rep_constants.texture_size[3], 0.0f);
+
     state.scis_x1 = 600;
     state.scis_y1 = 300;
     state.scis_x2 = 2;

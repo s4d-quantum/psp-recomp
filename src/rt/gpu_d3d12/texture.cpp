@@ -6,6 +6,7 @@ extern "C" {
 #include "../graphics_config.h"
 #include "../perf_stats.h"
 #include "../recomp.h"
+#include "../texrep.h"
 #include "../texture_scaler.h"
 }
 
@@ -61,6 +62,12 @@ struct TextureEntry {
     uint32_t pixel_count;
     uint32_t *pixels;
     DecodeJob *job;
+    uint32_t replacement_id;
+    uint32_t resource_width;
+    uint32_t resource_height;
+    DXGI_FORMAT dxgi_format;
+    const SrTexRepImage *replacement_src;
+    bool is_replacement;
     ID3D12Resource *resource;
     D3D12_RESOURCE_STATES state;
     D3D12_GPU_DESCRIPTOR_HANDLE descriptors;
@@ -291,6 +298,7 @@ static TextureEntry *allocate_entry(uint32_t *slot) {
             memset(entry, 0, sizeof(*entry));
             entry->occupied = true;
             entry->valid = true;
+            entry->dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
             entry->serial = s_next_serial++ & 0xffffu;
             if (!entry->serial) {
                 entry->serial = s_next_serial++ & 0xffffu;
@@ -578,6 +586,89 @@ static bool finish_decode(TextureEntry *entry) {
     return ok;
 }
 
+static DXGI_FORMAT dxgi_bc_format(SrTexRepBcFormat fmt) {
+    switch (fmt) {
+        case SR_TEXREP_BC1: return DXGI_FORMAT_BC1_UNORM;
+        case SR_TEXREP_BC3: return DXGI_FORMAT_BC3_UNORM;
+        case SR_TEXREP_BC7: return DXGI_FORMAT_BC7_UNORM;
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+static size_t bc_expected_bytes(SrTexRepBcFormat fmt, uint32_t w, uint32_t h) {
+    size_t bsize = (fmt == SR_TEXREP_BC1) ? 8u : 16u;
+    return (size_t)((w + 3u) / 4u) * (size_t)((h + 3u) / 4u) * bsize;
+}
+
+static bool is_bc_dxgi_format(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_BC1_UNORM ||
+           fmt == DXGI_FORMAT_BC3_UNORM ||
+           fmt == DXGI_FORMAT_BC7_UNORM;
+}
+
+static bool capture_replacement(
+    const GeState *state, const SrTexRepImage *rep,
+    GeD3D12TextureBinding *out) {
+    if (!rep || !rep->width || !rep->height ||
+        rep->width > 8192u || rep->height > 8192u) {
+        return false;
+    }
+    DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    bool use_bc = false;
+    if (rep->bc_data &&
+        rep->bc_format > SR_TEXREP_BC_NONE && rep->bc_format <= SR_TEXREP_BC7 &&
+        (rep->width % 4u) == 0 && (rep->height % 4u) == 0) {
+        size_t expected = bc_expected_bytes(rep->bc_format, rep->width, rep->height);
+        DXGI_FORMAT cand = dxgi_bc_format(rep->bc_format);
+        if (cand != DXGI_FORMAT_UNKNOWN && rep->bc_size >= expected) {
+            fmt = cand;
+            use_bc = true;
+        }
+    }
+    if (!use_bc && !rep->rgba) return false;
+
+    uint32_t kw = rep->key_width ? rep->key_width : (uint32_t)state->tex_w;
+    uint32_t kh = rep->key_height ? rep->key_height : (uint32_t)state->tex_h;
+    out->width = (uint16_t)kw;
+    out->height = (uint16_t)kh;
+    out->flags |= GE_D3D12_TEXTURE_REPLACEMENT;
+    if (kw < (uint32_t)state->tex_w) out->sampler.clamp_u = 1;
+    if (kh < (uint32_t)state->tex_h) out->sampler.clamp_v = 1;
+    out->sampler.mip_enabled = 0;
+
+    s_lookups++;
+    for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
+        TextureEntry *entry = &s_textures[i];
+        if (!entry->occupied || !entry->is_replacement ||
+            entry->replacement_id != rep->id) {
+            continue;
+        }
+        entry->lru = s_lru++;
+        entry->capture_generation = s_capture_generation;
+        out->handle = (entry->serial << 16) | i;
+        s_hits++;
+        return true;
+    }
+
+    uint32_t slot;
+    TextureEntry *entry = allocate_entry(&slot);
+    if (!entry) return false;
+    entry->is_replacement = true;
+    entry->replacement_id = rep->id;
+    entry->resource_width = rep->width;
+    entry->resource_height = rep->height;
+    entry->dxgi_format = fmt;
+    entry->key.mip_count = 1;
+    entry->replacement_src = rep;
+    entry->pending = true;
+    entry->lru = s_lru++;
+    entry->capture_generation = s_capture_generation;
+    out->handle = (entry->serial << 16) | slot;
+    s_misses++;
+    sr_perf_counter_add(SR_PERF_TEXTURE_MISSES, 1);
+    return true;
+}
+
 static bool create_resource(TextureEntry *entry) {
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -585,11 +676,15 @@ static bool create_resource(TextureEntry *entry) {
     heap.VisibleNodeMask = 1;
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = entry->key.width[0] * s_texture_scale;
-    desc.Height = entry->key.height[0] * s_texture_scale;
+    desc.Width = entry->is_replacement
+        ? entry->resource_width
+        : entry->key.width[0] * s_texture_scale;
+    desc.Height = entry->is_replacement
+        ? entry->resource_height
+        : entry->key.height[0] * s_texture_scale;
     desc.DepthOrArraySize = 1;
-    desc.MipLevels = entry->key.mip_count;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.MipLevels = entry->is_replacement ? 1u : entry->key.mip_count;
+    desc.Format = entry->dxgi_format;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     if (!check_hr(ged3d12_device()->CreateCommittedResource(
@@ -605,6 +700,85 @@ static bool create_resource(TextureEntry *entry) {
 static bool upload_entry(TextureEntry *entry) {
     if (!entry->resource && !create_resource(entry)) return false;
     ID3D12GraphicsCommandList *command_list = ged3d12_command_list();
+    if (entry->is_replacement) {
+        const SrTexRepImage *rep = entry->replacement_src;
+        if (!rep) return false;
+        UINT width = entry->resource_width;
+        UINT height = entry->resource_height;
+        DXGI_FORMAT fmt = entry->dxgi_format;
+        bool use_bc = is_bc_dxgi_format(fmt);
+        UINT src_row_bytes = 0;
+        UINT row_count = 0;
+        const uint8_t *source = nullptr;
+        if (use_bc) {
+            if (!rep->bc_data) return false;
+            UINT block_bytes = (fmt == DXGI_FORMAT_BC1_UNORM) ? 8u : 16u;
+            UINT blocks_x = (width + 3u) / 4u;
+            row_count = (height + 3u) / 4u;
+            src_row_bytes = blocks_x * block_bytes;
+            source = rep->bc_data;
+        } else {
+            if (!rep->rgba) return false;
+            row_count = height;
+            src_row_bytes = width * 4u;
+            source = reinterpret_cast<const uint8_t *>(rep->rgba);
+        }
+        UINT row_pitch =
+            (src_row_bytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u) &
+            ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+        UINT64 upload_size = (UINT64)row_pitch * row_count;
+        GeD3D12UploadSlice upload = {};
+        if (!ged3d12_upload_alloc(
+                upload_size, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &upload)) {
+            fprintf(stderr,
+                    "ged3d12: could not allocate %llu bytes for replacement texture\n",
+                    (unsigned long long)upload_size);
+            return false;
+        }
+        uint8_t *destination = static_cast<uint8_t *>(upload.cpu);
+        for (UINT y = 0; y < row_count; y++) {
+            memcpy(destination + (UINT64)y * row_pitch,
+                   source + (UINT64)y * src_row_bytes,
+                   src_row_bytes);
+            if (row_pitch > src_row_bytes) {
+                memset(destination + (UINT64)y * row_pitch + src_row_bytes,
+                       0, row_pitch - src_row_bytes);
+            }
+        }
+        D3D12_TEXTURE_COPY_LOCATION source_location = {};
+        source_location.pResource = upload.resource;
+        source_location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        source_location.PlacedFootprint.Offset = upload.offset;
+        source_location.PlacedFootprint.Footprint.Format = fmt;
+        source_location.PlacedFootprint.Footprint.Width = width;
+        source_location.PlacedFootprint.Footprint.Height = height;
+        source_location.PlacedFootprint.Footprint.Depth = 1;
+        source_location.PlacedFootprint.Footprint.RowPitch = row_pitch;
+
+        D3D12_TEXTURE_COPY_LOCATION destination_location = {};
+        destination_location.pResource = entry->resource;
+        destination_location.Type =
+            D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        destination_location.SubresourceIndex = 0;
+        command_list->CopyTextureRegion(
+            &destination_location, 0, 0, 0, &source_location, nullptr);
+
+        D3D12_RESOURCE_BARRIER barrier = {};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = entry->resource;
+        barrier.Transition.Subresource =
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        command_list->ResourceBarrier(1, &barrier);
+        entry->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        entry->replacement_src = nullptr;
+        entry->pending = false;
+        s_uploads++;
+        if (use_bc) sr_texrep_note_bc_upload();
+        return true;
+    }
     for (uint32_t level = 0; level < entry->key.mip_count; level++) {
         UINT width = entry->key.width[level] * s_texture_scale;
         UINT height = entry->key.height[level] * s_texture_scale;
@@ -758,6 +932,7 @@ bool ged3d12_texture_cache_init(void) {
     s_decode_us = 0;
     s_scale_us = 0;
     QueryPerformanceFrequency(&s_metric_frequency);
+    sr_texrep_set_prefer_bc(1);
     s_initialized = true;
     fprintf(
         stderr, "ged3d12: texture cache xBRZ scale %ux\n",
@@ -788,6 +963,7 @@ void ged3d12_texture_cache_shutdown(void) {
     memset(s_cluts, 0, sizeof(s_cluts));
     s_sampler_count = 0;
     s_texture_scale = 1u;
+    sr_texrep_set_prefer_bc(0);
     s_initialized = false;
     s_log = false;
 }
@@ -820,6 +996,14 @@ bool ged3d12_texture_capture(GeD3D12TextureBinding *out) {
                 GE_D3D12_TEXTURE_FRAMEBUFFER_FORMAT_SHIFT);
         return true;
     }
+    if (g_sr_texrep_active &&
+        state->tex_w > 0 && state->tex_h > 0 &&
+        state->tex_w <= 512 && state->tex_h <= 512) {
+        const SrTexRepImage *rep = sr_texrep_resolve(state, sr_present_count());
+        if (rep && capture_replacement(state, rep, out)) {
+            return true;
+        }
+    }
     if (s_texture_scale > 1u)
         out->flags |= GE_D3D12_TEXTURE_UPSCALED;
 
@@ -841,7 +1025,7 @@ bool ged3d12_texture_capture(GeD3D12TextureBinding *out) {
     s_lookups++;
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
         TextureEntry *entry = &s_textures[i];
-        if (!entry->occupied || !entry->valid ||
+        if (!entry->occupied || entry->is_replacement || !entry->valid ||
             entry->key_hash != key_hash ||
             entry->quick_hash != quick_hash ||
             memcmp(&entry->key, &key, sizeof(key)) != 0) {
@@ -869,7 +1053,8 @@ bool ged3d12_texture_capture(GeD3D12TextureBinding *out) {
     }
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
         TextureEntry *entry = &s_textures[i];
-        if (!entry->occupied || entry->key_hash != key_hash ||
+        if (!entry->occupied || entry->is_replacement ||
+            entry->key_hash != key_hash ||
             entry->content_hash != content_hash ||
             memcmp(&entry->key, &key, sizeof(key)) != 0) {
             continue;
@@ -969,11 +1154,12 @@ bool ged3d12_texture_bind(const GeD3D12TextureBinding *binding) {
             GeD3D12DescriptorSlice allocated = {};
             if (!ged3d12_srv_alloc(2, &allocated)) return false;
             D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
-            srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            srv.Format = entry->dxgi_format;
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srv.Shader4ComponentMapping =
                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Texture2D.MipLevels = entry->key.mip_count;
+            srv.Texture2D.MipLevels =
+                entry->is_replacement ? 1u : entry->key.mip_count;
             ged3d12_device()->CreateShaderResourceView(
                 entry->resource, &srv, allocated.cpu);
 
@@ -1022,7 +1208,7 @@ void ged3d12_texture_invalidate(uint32_t address, uint32_t bytes) {
     if (!s_initialized || !bytes) return;
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
         TextureEntry *entry = &s_textures[i];
-        if (entry->occupied && entry->valid &&
+        if (entry->occupied && !entry->is_replacement && entry->valid &&
             ged3d12_texture_key_overlaps(&entry->key, address, bytes)) {
             entry->valid = false;
             s_invalidations++;
@@ -1033,7 +1219,8 @@ void ged3d12_texture_invalidate(uint32_t address, uint32_t bytes) {
 void ged3d12_texture_invalidate_all(void) {
     if (!s_initialized) return;
     for (uint32_t i = 0; i < MAX_TEXTURES; i++) {
-        if (s_textures[i].occupied && s_textures[i].valid) {
+        if (s_textures[i].occupied && !s_textures[i].is_replacement &&
+            s_textures[i].valid) {
             s_textures[i].valid = false;
             s_invalidations++;
         }
