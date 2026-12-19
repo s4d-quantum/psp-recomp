@@ -92,6 +92,16 @@ SHADERS = (
     ),
 )
 
+POST_SHADERS = (
+    ("post/post.vert", "vert", "post_vert.inc", ()),
+    ("post/cas.frag", "frag", "post_cas_frag.inc", ()),
+    ("post/bloom_extract.frag", "frag", "post_bloom_extract_frag.inc", ()),
+    ("post/bloom_blur.frag", "frag", "post_bloom_blur_frag.inc", ()),
+    ("post/bloom_combine.frag", "frag", "post_bloom_combine_frag.inc", ()),
+    ("post/crt.frag", "frag", "post_crt_frag.inc", ()),
+    ("post/lcd.frag", "frag", "post_lcd_frag.inc", ()),
+)
+
 
 def sdk_glslang() -> Path | None:
     explicit_sdk = os.environ.get("VULKAN_SDK")
@@ -221,12 +231,18 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="compile and fail if checked-in includes differ",
     )
+    parser.add_argument(
+        "--post-only",
+        action="store_true",
+        help="compile or check only the built-in post-processing shaders",
+    )
     args = parser.parse_args(argv)
 
     try:
         glslang = find_glslang(args.glslang)
+        targets = POST_SHADERS if args.post_only else (SHADERS + POST_SHADERS)
         stale: list[Path] = []
-        for source_name, stage, output_name, defines in SHADERS:
+        for source_name, stage, output_name, defines in targets:
             source = SHADER_DIR / source_name
             output = BACKEND_DIR / output_name
             rendered = render_include(

@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "post_chain.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,6 +48,12 @@ typedef struct SrGraphicsConfig {
     uint32_t d3d12_full_rate;
     int anti_aliasing;
     uint32_t skip_startup;
+    char post_chain[SR_POST_CHAIN_MAX];
+    float post_cas_sharpness;
+    float post_bloom_threshold;
+    float post_bloom_strength;
+    float post_crt_strength;
+    float post_lcd_strength;
 } SrGraphicsConfig;
 
 typedef struct SrGraphicsAutoCaps {
@@ -88,6 +96,9 @@ int sr_graphics_config_save(
     const SrGraphicsConfig *config, char *error, size_t error_size);
 int sr_graphics_effective_scale(
     uint32_t *scale, char *error, size_t error_size);
+int sr_graphics_post_plan(
+    const SrGraphicsConfig *config, SrPostChainPlan *plan,
+    char *error, size_t error_size);
 
 #ifdef __cplusplus
 }

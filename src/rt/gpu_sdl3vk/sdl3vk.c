@@ -19,6 +19,7 @@
 #include "sdl3vk.h"
 #include "ge_gpu.h"
 #include "pipeline_cache_vk.h"
+#include "post_vk.h"
 #include "present_cache.h"
 #include "present_layout.h"
 #include "../audio.h"
@@ -99,9 +100,10 @@ static int      s_pad_present;
 static SrVkPresentCache s_present_cache;
 static uint64_t s_present_reused;
 static int s_present_repeats;
-static int s_smaa_enabled;
-static uint32_t s_smaa_width;
-static uint32_t s_smaa_height;
+static SrPostChainPlan s_post_plan;
+static int s_post_enabled;
+static uint32_t s_post_width;
+static uint32_t s_post_height;
 static SrHostLifecycle s_lifecycle;
 static SDL_AtomicInt s_system_suspended;
 static SDL_AtomicInt s_system_suspend_requested;
@@ -560,9 +562,10 @@ int sdl3vk_init(const char *title) {
     s_timestamp_bits = 0;
     s_timestamp_period = 0.0f;
     s_bc_supported = 0;
-    s_smaa_enabled = 0;
-    s_smaa_width = 0;
-    s_smaa_height = 0;
+    memset(&s_post_plan, 0, sizeof(s_post_plan));
+    s_post_enabled = 0;
+    s_post_width = 0;
+    s_post_height = 0;
     memset(&s_pipeline_cache, 0, sizeof(s_pipeline_cache));
     sr_vk_present_invalidate(&s_present_cache);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
@@ -723,18 +726,30 @@ int sdl3vk_init(const char *title) {
             return 0;
         }
         graphics = sr_graphics_config_get();
-        if (graphics->anti_aliasing ==
-                SR_GRAPHICS_ANTI_ALIASING_SMAA &&
-            !caps.smaa_supported) {
+        {
+            char post_error[256];
+            if (!sr_graphics_post_plan(
+                    graphics, &s_post_plan, post_error, sizeof(post_error))) {
+                fprintf(
+                    stderr, "sdl3vk: invalid post_chain: %s\n", post_error);
+                return 0;
+            }
+        }
+        if (s_post_plan.uses_smaa && !caps.smaa_supported) {
             fprintf(
                 stderr,
                 "sdl3vk: SMAA required Vulkan image formats are "
                 "unsupported\n");
             return 0;
         }
-        s_smaa_enabled =
-            graphics->anti_aliasing ==
-            SR_GRAPHICS_ANTI_ALIASING_SMAA;
+        if (s_post_plan.has_non_smaa && !sr_vk_post_supported(s_pdev)) {
+            fprintf(
+                stderr,
+                "sdl3vk: post-processing required Vulkan image formats are "
+                "unsupported\n");
+            return 0;
+        }
+        s_post_enabled = (s_post_plan.count > 0);
         fprintf(
             stderr,
             "graphics: %s quality -> %ux internal, %ux textures, "
@@ -803,6 +818,7 @@ int sdl3vk_init(const char *title) {
         uint64_t shader_hash = SR_VK_PIPELINE_HASH_INIT;
         shader_hash = gegpu_shader_hash(shader_hash);
         shader_hash = sr_vk_smaa_shader_hash(shader_hash);
+        shader_hash = sr_vk_post_shader_hash(shader_hash);
         if (!sr_vk_pipeline_cache_init(
                 &s_pipeline_cache, s_pdev, s_dev,
                 "cache/vulkan-pipelines.bin",
@@ -900,10 +916,11 @@ int sdl3vk_init(const char *title) {
     fprintf(
         stderr,
         "sdl3vk: init ok (%ux%u swapchain, fmt %d, gamepad=%s, "
-        "gpu_timing=%s, smaa=%s)\n",
+        "gpu_timing=%s, smaa=%s, post_passes=%zu)\n",
         s_swap_ext.width, s_swap_ext.height, (int)s_swap_fmt,
         s_pad ? "yes" : "no", s_timestamp_pool ? "yes" : "no",
-        s_smaa_enabled ? "enabled" : "off");
+        s_post_plan.uses_smaa ? "enabled" : "off",
+        s_post_plan.count);
     return 1;
 }
 
@@ -1106,33 +1123,39 @@ static int present_common(
     int capture_requested = s_capture_count > 0;
     int redraw = s_present_repeats || capture_requested;
     SrVkCaptureLayout capture_layout = {0};
-    if (s_smaa_enabled) {
-        SrVkExtent extent;
-        if (!sr_vk_internal_extent(
-                sr_graphics_config_get()->internal_resolution,
-                &extent)) {
-            fprintf(stderr, "sdl3vk: invalid SMAA internal resolution\n");
-            return -2;
+    if (s_post_enabled) {
+        if (!do_upload) {
+            SrVkExtent extent;
+            if (!sr_vk_internal_extent(
+                    sr_graphics_config_get()->internal_resolution,
+                    &extent)) {
+                fprintf(stderr, "sdl3vk: invalid post internal resolution\n");
+                return -2;
+            }
+            displayw = (int)extent.width;
+            displayh = (int)extent.height;
+        } else {
+            displayw = srcw;
+            displayh = srch;
         }
-        displayw = (int)extent.width;
-        displayh = (int)extent.height;
-        if (s_smaa_width != (uint32_t)displayw ||
-            s_smaa_height != (uint32_t)displayh) {
+        if (s_post_width != (uint32_t)displayw ||
+            s_post_height != (uint32_t)displayh) {
             redraw = 1;
         }
     }
     poll_input(&quit, &redraw);
     if (quit) return 0;
-    if (s_smaa_enabled &&
-        !sr_vk_smaa_prepare(
+    if (s_post_enabled &&
+        !sr_vk_post_prepare(
             s_pdev, s_dev, s_queue, s_qfam,
             s_pipeline_cache.handle,
+            &s_post_plan,
             (uint32_t)displayw, (uint32_t)displayh)) {
         return -2;
     }
-    if (s_smaa_enabled) {
-        s_smaa_width = (uint32_t)displayw;
-        s_smaa_height = (uint32_t)displayh;
+    if (s_post_enabled) {
+        s_post_width = (uint32_t)displayw;
+        s_post_height = (uint32_t)displayh;
     }
     if (sr_vk_present_can_reuse(&s_present_cache, generation, redraw)) {
         sr_vk_present_reused(&s_present_cache);
@@ -1222,11 +1245,12 @@ static int present_common(
         }
         VkImage display_source = src;
         int capture_bgra = do_upload;
-        if (s_smaa_enabled) {
-            display_source = sr_vk_smaa_record(
-                s_cmd, src, (uint32_t)srcw, (uint32_t)srch);
+        if (s_post_enabled) {
+            display_source = sr_vk_post_record(
+                s_cmd, src, (uint32_t)srcw, (uint32_t)srch,
+                (uint32_t)s_gpu_flip);
             if (!display_source) {
-                fprintf(stderr, "sdl3vk: SMAA recording failed\n");
+                fprintf(stderr, "sdl3vk: post-processing recording failed\n");
                 return -2;
             }
             capture_bgra = 0;
@@ -1493,11 +1517,13 @@ void sdl3vk_shutdown(void) {
     sr_vk_present_invalidate(&s_present_cache);
     if (s_dev) vkDeviceWaitIdle(s_dev);
     destroy_swapchain();
+    sr_vk_post_shutdown();
     sr_vk_smaa_shutdown();
     sr_vk_pipeline_cache_shutdown(&s_pipeline_cache);
-    s_smaa_enabled = 0;
-    s_smaa_width = 0;
-    s_smaa_height = 0;
+    memset(&s_post_plan, 0, sizeof(s_post_plan));
+    s_post_enabled = 0;
+    s_post_width = 0;
+    s_post_height = 0;
     destroy_capture_buffer();
     if (s_timestamp_pool)
         vkDestroyQueryPool(s_dev, s_timestamp_pool, NULL);

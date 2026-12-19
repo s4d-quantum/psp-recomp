@@ -270,6 +270,8 @@ static void set_environment(const char *name, const char *value) {
  *   --texdump <dir>      dump each unique texture once as PNG + index.tsv (SR_TEXDUMP_DIR)
  *   --texpack <dir>      hash-keyed texture replacement pack (SR_TEXPACK_DIR)
  *   --texrep-allow-vram  also key/replace VRAM-sourced textures (SR_TEXREP_ALLOW_VRAM=1)
+ *   --post-chain <list>  comma-separated Vulkan post-processing passes (SR_POST_CHAIN)
+ *   --post-shader-dir <d> directory searched first for custom post *.spv shaders (SR_POST_SHADER_DIR)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
     int argc, char **argv, const char **log_path,
@@ -288,7 +290,9 @@ static int take_player_options(
                           strcmp(name, "--warp") == 0 ||
                           strcmp(name, "--seed") == 0 ||
                           strcmp(name, "--texdump") == 0 ||
-                          strcmp(name, "--texpack") == 0;
+                          strcmp(name, "--texpack") == 0 ||
+                          strcmp(name, "--post-chain") == 0 ||
+                          strcmp(name, "--post-shader-dir") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -338,6 +342,10 @@ static int take_player_options(
                 set_environment("SR_TEXDUMP_DIR", value);
             } else if (strcmp(name, "--texpack") == 0) {
                 set_environment("SR_TEXPACK_DIR", value);
+            } else if (strcmp(name, "--post-chain") == 0) {
+                set_environment("SR_POST_CHAIN", value);
+            } else if (strcmp(name, "--post-shader-dir") == 0) {
+                set_environment("SR_POST_SHADER_DIR", value);
             }
             continue;
         }

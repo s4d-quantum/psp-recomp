@@ -1,5 +1,6 @@
 extern "C" {
 #include "recomp.h"
+#include "texrep.h"
 }
 
 #include <cstdlib>
@@ -15,6 +16,10 @@ void sr_gpu_vram_read(uint32_t, uint32_t) {}
 void sr_gpu_vram_dirty(uint32_t, uint32_t) {}
 void sr_gpu_vram_prepare_write(uint32_t, uint32_t) {}
 void sr_yield(CpuState *) {}
+int g_sr_texrep_active;
+void sr_texrep_get_stats(SrTexRepStats *out) {
+    if (out) std::memset(out, 0, sizeof(*out));
+}
 }
 
 static constexpr uint32_t TEST_HLE_NID = 0x11111111u;

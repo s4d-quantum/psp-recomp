@@ -121,6 +121,12 @@ int main(void) {
         "default anti-aliasing", (uint32_t)config.anti_aliasing,
         SR_GRAPHICS_ANTI_ALIASING_OFF);
     check_u32("default startup skip", config.skip_startup, 0);
+    check_true("default post_chain empty", config.post_chain[0] == '\0');
+    check_true("default post_cas_sharpness", config.post_cas_sharpness == 0.50f);
+    check_true("default post_bloom_threshold", config.post_bloom_threshold == 0.75f);
+    check_true("default post_bloom_strength", config.post_bloom_strength == 0.35f);
+    check_true("default post_crt_strength", config.post_crt_strength == 0.50f);
+    check_true("default post_lcd_strength", config.post_lcd_strength == 0.50f);
 
     check_true(
         "parse graphics config",
@@ -132,7 +138,13 @@ int main(void) {
             "texture_scale = 4\n"
             "d3d12_full_rate = 1\n"
             "anti_aliasing = smaa\n"
-            "skip_startup = on\n",
+            "skip_startup = on\n"
+            "post_chain = bloom,cas,my_shader\n"
+            "post_cas_sharpness = 0.80\n"
+            "post_bloom_threshold = 0.60\n"
+            "post_bloom_strength = 0.45\n"
+            "post_crt_strength = 0.30\n"
+            "post_lcd_strength = 0.20\n",
             error, sizeof(error)));
     check_u32(
         "parsed quality", (uint32_t)config.quality_mode,
@@ -147,6 +159,14 @@ int main(void) {
         "parsed anti-aliasing", (uint32_t)config.anti_aliasing,
         SR_GRAPHICS_ANTI_ALIASING_SMAA);
     check_u32("parsed startup skip", config.skip_startup, 1);
+    check_true(
+        "parsed post_chain",
+        strcmp(config.post_chain, "bloom,cas,my_shader") == 0);
+    check_true("parsed post_cas_sharpness", config.post_cas_sharpness > 0.79f && config.post_cas_sharpness < 0.81f);
+    check_true("parsed post_bloom_threshold", config.post_bloom_threshold > 0.59f && config.post_bloom_threshold < 0.61f);
+    check_true("parsed post_bloom_strength", config.post_bloom_strength > 0.44f && config.post_bloom_strength < 0.46f);
+    check_true("parsed post_crt_strength", config.post_crt_strength > 0.29f && config.post_crt_strength < 0.31f);
+    check_true("parsed post_lcd_strength", config.post_lcd_strength > 0.19f && config.post_lcd_strength < 0.21f);
 
     sr_graphics_config_defaults(&config);
     check_true(
@@ -219,6 +239,42 @@ int main(void) {
         !sr_graphics_config_parse(
             &config, "anisotropic_filtering=16\n",
             error, sizeof(error)));
+    sr_graphics_config_defaults(&config);
+    check_true(
+        "reject invalid post_chain",
+        !sr_graphics_config_parse(
+            &config, "post_chain=../evil\n",
+            error, sizeof(error)));
+    sr_graphics_config_defaults(&config);
+    check_true(
+        "reject invalid post_cas_sharpness",
+        !sr_graphics_config_parse(
+            &config, "post_cas_sharpness=1.5\n",
+            error, sizeof(error)));
+    sr_graphics_config_defaults(&config);
+    check_true(
+        "reject invalid post_bloom_threshold",
+        !sr_graphics_config_parse(
+            &config, "post_bloom_threshold=2.5\n",
+            error, sizeof(error)));
+    sr_graphics_config_defaults(&config);
+    check_true(
+        "reject invalid post_bloom_strength",
+        !sr_graphics_config_parse(
+            &config, "post_bloom_strength=-0.1\n",
+            error, sizeof(error)));
+    sr_graphics_config_defaults(&config);
+    check_true(
+        "reject invalid post_crt_strength",
+        !sr_graphics_config_parse(
+            &config, "post_crt_strength=nan\n",
+            error, sizeof(error)));
+    sr_graphics_config_defaults(&config);
+    check_true(
+        "reject invalid post_lcd_strength",
+        !sr_graphics_config_parse(
+            &config, "post_lcd_strength=1.1\n",
+            error, sizeof(error)));
 
     check_true(
         "temporary config path",
@@ -242,6 +298,12 @@ int main(void) {
     config.d3d12_full_rate = 1;
     config.anti_aliasing = SR_GRAPHICS_ANTI_ALIASING_SMAA;
     config.skip_startup = 1;
+    strcpy(config.post_chain, "bloom,crt");
+    config.post_cas_sharpness = 0.65f;
+    config.post_bloom_threshold = 0.80f;
+    config.post_bloom_strength = 0.40f;
+    config.post_crt_strength = 0.55f;
+    config.post_lcd_strength = 0.25f;
     check_true(
         "save graphics config",
         sr_graphics_config_save(&config, error, sizeof(error)));
@@ -272,7 +334,7 @@ int main(void) {
         sr_graphics_config_get()->skip_startup, 1);
     {
         FILE *file = fopen(config_path, "rb");
-        char text[256] = {0};
+        char text[1024] = {0};
         check_true("open saved graphics config", file != NULL);
         if (file) {
             size_t length = fread(text, 1, sizeof(text) - 1u, file);
@@ -299,7 +361,51 @@ int main(void) {
             check_true(
                 "saved startup skip text",
                 strstr(text, "skip_startup = on") != NULL);
+            check_true(
+                "saved post_chain text",
+                strstr(text, "post_chain = bloom,crt") != NULL);
+            check_true(
+                "saved post_cas_sharpness text",
+                strstr(text, "post_cas_sharpness = 0.65") != NULL);
+            check_true(
+                "saved post_bloom_threshold text",
+                strstr(text, "post_bloom_threshold = 0.80") != NULL);
+            check_true(
+                "saved post_bloom_strength text",
+                strstr(text, "post_bloom_strength = 0.40") != NULL);
+            check_true(
+                "saved post_crt_strength text",
+                strstr(text, "post_crt_strength = 0.55") != NULL);
+            check_true(
+                "saved post_lcd_strength text",
+                strstr(text, "post_lcd_strength = 0.25") != NULL);
+            {
+                SrGraphicsConfig roundtrip;
+                sr_graphics_config_defaults(&roundtrip);
+                check_true(
+                    "roundtrip parse saved config",
+                    sr_graphics_config_parse(
+                        &roundtrip, text, error, sizeof(error)));
+                check_true(
+                    "roundtrip post_chain",
+                    strcmp(roundtrip.post_chain, "bloom,crt") == 0);
+            }
         }
+    }
+    {
+        SrPostChainPlan plan;
+        check_true(
+            "post plan from config",
+            sr_graphics_post_plan(&config, &plan, error, sizeof(error)));
+        check_u32("post plan count with auto smaa", (uint32_t)plan.count, 3);
+        check_u32("post plan prepends smaa", (uint32_t)plan.passes[0].kind, SR_POST_PASS_SMAA);
+        check_true("post plan env override", sr_test_set_env("SR_POST_CHAIN", "lcd"));
+        check_true(
+            "post plan with env override",
+            sr_graphics_post_plan(&config, &plan, error, sizeof(error)));
+        check_u32("post plan override count", (uint32_t)plan.count, 2);
+        check_u32("post plan override pass 1", (uint32_t)plan.passes[1].kind, SR_POST_PASS_LCD);
+        check_true("clear post chain override", sr_test_set_env("SR_POST_CHAIN", NULL));
     }
     check_true(
         "set scale override",

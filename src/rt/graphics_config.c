@@ -78,6 +78,26 @@ static int toggle_from_name(const char *name) {
     return -1;
 }
 
+static int parse_float_range(
+    const char *value, float min_v, float max_v, float *out) {
+    char *end = NULL;
+    double parsed;
+    if (!value || !value[0] || !out) return 0;
+    errno = 0;
+    parsed = strtod(value, &end);
+    if (errno || !end || end == value || *trim(end) != '\0')
+        return 0;
+    if (!(parsed == parsed)) return 0;
+    if (parsed < (double)min_v || parsed > (double)max_v)
+        return 0;
+    *out = (float)parsed;
+    return 1;
+}
+
+static int valid_float_range(float value, float min_v, float max_v) {
+    return (value == value) && value >= min_v && value <= max_v;
+}
+
 static int quality_from_name(const char *name) {
     if (text_equal(name, "auto"))
         return SR_GRAPHICS_QUALITY_AUTO;
@@ -104,6 +124,12 @@ void sr_graphics_config_defaults(SrGraphicsConfig *config) {
     config->d3d12_full_rate = 0u;
     config->anti_aliasing = SR_GRAPHICS_ANTI_ALIASING_OFF;
     config->skip_startup = 0u;
+    config->post_chain[0] = '\0';
+    config->post_cas_sharpness = 0.50f;
+    config->post_bloom_threshold = 0.75f;
+    config->post_bloom_strength = 0.35f;
+    config->post_crt_strength = 0.50f;
+    config->post_lcd_strength = 0.50f;
 }
 
 const char *sr_graphics_quality_name(int quality_mode) {
@@ -324,6 +350,123 @@ int sr_graphics_config_parse(
             }
             seen |= setting;
             config->skip_startup = (uint32_t)enabled;
+        } else if (text_equal(name, "post_chain")) {
+            char post_error[256];
+            setting = 128u;
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            if (strlen(value) >= sizeof(config->post_chain)) {
+                set_error(
+                    error, error_size, line_number,
+                    "post_chain is too long", NULL);
+                return 0;
+            }
+            if (!sr_post_validate_chain_text(
+                    value, post_error, sizeof(post_error))) {
+                set_error(
+                    error, error_size, line_number,
+                    "invalid post_chain", post_error);
+                return 0;
+            }
+            seen |= setting;
+            if (text_equal(value, "off") || text_equal(value, "none"))
+                config->post_chain[0] = '\0';
+            else
+                strcpy(config->post_chain, value);
+        } else if (text_equal(name, "post_cas_sharpness")) {
+            float parsed = 0.0f;
+            setting = 256u;
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            if (!parse_float_range(value, 0.0f, 1.0f, &parsed)) {
+                set_error(
+                    error, error_size, line_number,
+                    "post_cas_sharpness must be a float from 0.0 to 1.0",
+                    value);
+                return 0;
+            }
+            seen |= setting;
+            config->post_cas_sharpness = parsed;
+        } else if (text_equal(name, "post_bloom_threshold")) {
+            float parsed = 0.0f;
+            setting = 512u;
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            if (!parse_float_range(value, 0.0f, 2.0f, &parsed)) {
+                set_error(
+                    error, error_size, line_number,
+                    "post_bloom_threshold must be a float from 0.0 to 2.0",
+                    value);
+                return 0;
+            }
+            seen |= setting;
+            config->post_bloom_threshold = parsed;
+        } else if (text_equal(name, "post_bloom_strength")) {
+            float parsed = 0.0f;
+            setting = 1024u;
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            if (!parse_float_range(value, 0.0f, 2.0f, &parsed)) {
+                set_error(
+                    error, error_size, line_number,
+                    "post_bloom_strength must be a float from 0.0 to 2.0",
+                    value);
+                return 0;
+            }
+            seen |= setting;
+            config->post_bloom_strength = parsed;
+        } else if (text_equal(name, "post_crt_strength")) {
+            float parsed = 0.0f;
+            setting = 2048u;
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            if (!parse_float_range(value, 0.0f, 1.0f, &parsed)) {
+                set_error(
+                    error, error_size, line_number,
+                    "post_crt_strength must be a float from 0.0 to 1.0",
+                    value);
+                return 0;
+            }
+            seen |= setting;
+            config->post_crt_strength = parsed;
+        } else if (text_equal(name, "post_lcd_strength")) {
+            float parsed = 0.0f;
+            setting = 4096u;
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            if (!parse_float_range(value, 0.0f, 1.0f, &parsed)) {
+                set_error(
+                    error, error_size, line_number,
+                    "post_lcd_strength must be a float from 0.0 to 1.0",
+                    value);
+                return 0;
+            }
+            seen |= setting;
+            config->post_lcd_strength = parsed;
         } else {
             set_error(
                 error, error_size, line_number,
@@ -493,7 +636,13 @@ int sr_graphics_config_save(
         config->texture_scale < SR_TEXTURE_SCALE_MIN ||
         config->texture_scale > SR_TEXTURE_SCALE_MAX ||
         config->d3d12_full_rate > 1u ||
-        config->skip_startup > 1u) {
+        config->skip_startup > 1u ||
+        !sr_post_validate_chain_text(config->post_chain, NULL, 0) ||
+        !valid_float_range(config->post_cas_sharpness, 0.0f, 1.0f) ||
+        !valid_float_range(config->post_bloom_threshold, 0.0f, 2.0f) ||
+        !valid_float_range(config->post_bloom_strength, 0.0f, 2.0f) ||
+        !valid_float_range(config->post_crt_strength, 0.0f, 1.0f) ||
+        !valid_float_range(config->post_lcd_strength, 0.0f, 1.0f)) {
         set_error(
             error, error_size, 0,
             "graphics config contains invalid values", NULL);
@@ -516,17 +665,29 @@ int sr_graphics_config_save(
     }
     ok = fprintf(
             file,
-        "# PSP recomp graphics config v4\n"
+        "# PSP recomp graphics config v5\n"
         "renderer = %s\n"
         "quality = %s\n"
         "internal_resolution = %u\n"
         "texture_scale = %u\n"
         "d3d12_full_rate = %u\n"
         "anti_aliasing = %s\n"
-        "skip_startup = %s\n",
+        "skip_startup = %s\n"
+        "post_chain = %s\n"
+        "post_cas_sharpness = %.2f\n"
+        "post_bloom_threshold = %.2f\n"
+        "post_bloom_strength = %.2f\n"
+        "post_crt_strength = %.2f\n"
+        "post_lcd_strength = %.2f\n",
         renderer, quality, config->internal_resolution,
         config->texture_scale, config->d3d12_full_rate,
-        anti_aliasing, config->skip_startup ? "on" : "off") > 0 &&
+        anti_aliasing, config->skip_startup ? "on" : "off",
+        config->post_chain[0] ? config->post_chain : "off",
+        config->post_cas_sharpness,
+        config->post_bloom_threshold,
+        config->post_bloom_strength,
+        config->post_crt_strength,
+        config->post_lcd_strength) > 0 &&
          sr_file_commit(file);
     if (fclose(file) != 0) ok = 0;
     if (!ok) {
@@ -629,5 +790,33 @@ int sr_graphics_effective_scale(
         return 0;
     }
     *scale = (uint32_t)parsed;
+    return 1;
+}
+
+int sr_graphics_post_plan(
+    const SrGraphicsConfig *config, SrPostChainPlan *plan,
+    char *error, size_t error_size) {
+    const char *env_override = getenv("SR_POST_CHAIN");
+    const char *spec;
+    int include_smaa;
+
+    if (error && error_size) error[0] = '\0';
+    if (!config || !plan) {
+        set_error(error, error_size, 0, "invalid post plan arguments", NULL);
+        return 0;
+    }
+
+    spec = (env_override && env_override[0])
+        ? env_override
+        : config->post_chain;
+    include_smaa = (config->anti_aliasing == SR_GRAPHICS_ANTI_ALIASING_SMAA);
+    if (!sr_post_parse_chain(spec, include_smaa, plan, error, error_size))
+        return 0;
+
+    plan->cas_sharpness = config->post_cas_sharpness;
+    plan->bloom_threshold = config->post_bloom_threshold;
+    plan->bloom_strength = config->post_bloom_strength;
+    plan->crt_strength = config->post_crt_strength;
+    plan->lcd_strength = config->post_lcd_strength;
     return 1;
 }
