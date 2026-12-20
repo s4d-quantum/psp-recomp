@@ -29,8 +29,11 @@
 #include "recomp.h"
 #include "settings_path.h"
 #include "startup_check.h"
+#include "ui_layout.h"
 #include "widescreen.h"
 
+#include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -274,6 +277,10 @@ static void set_environment(const char *name, const char *value) {
  *   --post-chain <list>  comma-separated Vulkan post-processing passes (SR_POST_CHAIN)
  *   --post-shader-dir <d> directory searched first for custom post *.spv shaders (SR_POST_SHADER_DIR)
  *   --aspect <mode>      aspect ratio: native|16:9|16:10|21:9|4:3|stretch (SR_ASPECT_MODE)
+ *   --ui-layout <path>   UI region anchor TOML (SR_UI_LAYOUT)
+ *   --ui-scale <float>   UI scale multiplier 0.50..4.00 (SR_UI_SCALE)
+ *   --ui-scale-mode <m>  UI scaling mode: auto|integer|sharp_bilinear (SR_UI_SCALE_MODE)
+ *   --ui-layer <policy>  split UI layer: auto|on|off (SR_UI_LAYER)
  *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
@@ -296,7 +303,11 @@ static int take_player_options(
                           strcmp(name, "--texpack") == 0 ||
                           strcmp(name, "--post-chain") == 0 ||
                           strcmp(name, "--post-shader-dir") == 0 ||
-                          strcmp(name, "--aspect") == 0;
+                          strcmp(name, "--aspect") == 0 ||
+                          strcmp(name, "--ui-layout") == 0 ||
+                          strcmp(name, "--ui-scale") == 0 ||
+                          strcmp(name, "--ui-scale-mode") == 0 ||
+                          strcmp(name, "--ui-layer") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -359,6 +370,41 @@ static int take_player_options(
                     return -1;
                 }
                 set_environment("SR_ASPECT_MODE", value);
+            } else if (strcmp(name, "--ui-layout") == 0) {
+                set_environment("SR_UI_LAYOUT", value);
+            } else if (strcmp(name, "--ui-scale") == 0) {
+                char *end = NULL;
+                double parsed;
+                errno = 0;
+                parsed = strtod(value, &end);
+                if (errno || !end || *end != '\0' || !isfinite(parsed) ||
+                    parsed < (double)SR_GRAPHICS_UI_SCALE_MIN ||
+                    parsed > (double)SR_GRAPHICS_UI_SCALE_MAX) {
+                    fprintf(stderr,
+                            "invalid --ui-scale value '%s' "
+                            "(expected float from 0.50 to 4.00)\n",
+                            value);
+                    return -1;
+                }
+                set_environment("SR_UI_SCALE", value);
+            } else if (strcmp(name, "--ui-scale-mode") == 0) {
+                if (sr_graphics_ui_scale_mode_from_name(value) < 0) {
+                    fprintf(stderr,
+                            "invalid --ui-scale-mode value '%s' "
+                            "(expected auto|integer|sharp_bilinear)\n",
+                            value);
+                    return -1;
+                }
+                set_environment("SR_UI_SCALE_MODE", value);
+            } else if (strcmp(name, "--ui-layer") == 0) {
+                if (sr_ui_layout_policy_from_name(value) < 0) {
+                    fprintf(stderr,
+                            "invalid --ui-layer value '%s' "
+                            "(expected auto|on|off)\n",
+                            value);
+                    return -1;
+                }
+                set_environment("SR_UI_LAYER", value);
             }
             continue;
         }
@@ -439,6 +485,7 @@ int main(int argc, char **argv) {
     sr_checkpoint_init();
     sr_texrep_init();
     sr_widescreen_init();
+    sr_ui_layout_init();
     if (headless && strcmp(renderer, "vk") != 0 && !getenv("SDL_VIDEODRIVER")) {
         set_environment("SDL_VIDEODRIVER", "dummy");
     }

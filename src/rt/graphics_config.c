@@ -123,11 +123,16 @@ int sr_graphics_aspect_from_name(const char *name) {
 }
 
 static int ui_scale_mode_from_name(const char *name) {
+    if (!name) return -1;
     if (text_equal(name, "auto")) return SR_GRAPHICS_UI_SCALE_AUTO;
     if (text_equal(name, "integer")) return SR_GRAPHICS_UI_SCALE_INTEGER;
     if (text_equal(name, "sharp_bilinear"))
         return SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR;
     return -1;
+}
+
+int sr_graphics_ui_scale_mode_from_name(const char *name) {
+    return ui_scale_mode_from_name(name);
 }
 
 static int input_mode_from_name(const char *name) {
@@ -824,6 +829,39 @@ int sr_graphics_effective_aspect(void) {
     if (s_initialized)
         return s_config.aspect_mode;
     return SR_GRAPHICS_ASPECT_NATIVE;
+}
+
+float sr_graphics_effective_ui_scale(void) {
+    if (s_initialized && s_live_aspect_override)
+        return s_config.ui_scale;
+    {
+        const char *env_override = getenv("SR_UI_SCALE");
+        float parsed = 0.0f;
+        if (env_override && env_override[0] &&
+            parse_float_range(
+                env_override, SR_GRAPHICS_UI_SCALE_MIN,
+                SR_GRAPHICS_UI_SCALE_MAX, &parsed)) {
+            return parsed;
+        }
+    }
+    if (s_initialized)
+        return s_config.ui_scale;
+    return 1.00f;
+}
+
+int sr_graphics_effective_ui_scale_mode(void) {
+    if (s_initialized && s_live_aspect_override)
+        return s_config.ui_scale_mode;
+    {
+        const char *env_override = getenv("SR_UI_SCALE_MODE");
+        if (env_override && env_override[0]) {
+            int parsed = ui_scale_mode_from_name(env_override);
+            if (parsed >= 0) return parsed;
+        }
+    }
+    if (s_initialized)
+        return s_config.ui_scale_mode;
+    return SR_GRAPHICS_UI_SCALE_AUTO;
 }
 
 int sr_graphics_config_save(

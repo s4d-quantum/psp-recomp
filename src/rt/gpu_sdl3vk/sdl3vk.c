@@ -330,13 +330,17 @@ static int write_capture(
     const uint8_t *pixels = (const uint8_t *)s_capture_map;
     int ok = 1;
     for (uint32_t y = 0; y < layout->height; y++) {
-        uint32_t source_y =
-            y * layout->source_step + layout->sample_offset;
+        uint32_t source_y = layout->source_step
+            ? (y * layout->source_step + layout->sample_offset)
+            : (uint32_t)(((uint64_t)y * layout->sample_offset +
+                          layout->sample_offset / 2u) / layout->height);
         const uint8_t *source =
             pixels + (size_t)source_y * source_width * 4u;
         for (uint32_t x = 0; x < layout->width; x++) {
-            uint32_t source_x =
-                x * layout->source_step + layout->sample_offset;
+            uint32_t source_x = layout->source_step
+                ? (x * layout->source_step + layout->sample_offset)
+                : (uint32_t)(((uint64_t)x * source_width +
+                              source_width / 2u) / layout->width);
             row[x * 3u] =
                 source[source_x * 4u + (bgra ? 2u : 0u)];
             row[x * 3u + 1u] = source[source_x * 4u + 1u];
@@ -1303,20 +1307,8 @@ static int present_common(
     int redraw = s_present_repeats || capture_requested;
     SrVkCaptureLayout capture_layout = {0};
     if (s_post_enabled) {
-        if (!do_upload) {
-            SrVkExtent extent;
-            if (!sr_vk_internal_extent(
-                    sr_graphics_config_get()->internal_resolution,
-                    &extent)) {
-                fprintf(stderr, "sdl3vk: invalid post internal resolution\n");
-                return -2;
-            }
-            displayw = (int)extent.width;
-            displayh = (int)extent.height;
-        } else {
-            displayw = srcw;
-            displayh = srch;
-        }
+        displayw = srcw;
+        displayh = srch;
         if (s_post_width != (uint32_t)displayw ||
             s_post_height != (uint32_t)displayh) {
             redraw = 1;
@@ -1407,11 +1399,17 @@ static int present_common(
         if (!sr_vk_capture_layout(
                 (uint32_t)displayw, (uint32_t)displayh,
                 internal_resolution, &capture_layout)) {
-            fprintf(
-                stderr,
-                "sdl3vk: unsupported capture source size %dx%d\n",
-                displayw, displayh);
-            return -2;
+            if (displayw <= 0 || displayh <= 0) {
+                fprintf(
+                    stderr,
+                    "sdl3vk: unsupported capture source size %dx%d\n",
+                    displayw, displayh);
+                return -2;
+            }
+            capture_layout.width = internal_resolution ? (uint32_t)displayw : PSP_W;
+            capture_layout.height = internal_resolution ? (uint32_t)displayh : PSP_H;
+            capture_layout.source_step = 0u;
+            capture_layout.sample_offset = (uint32_t)displayh;
         }
     }
     if (capture_requested &&
@@ -1720,6 +1718,22 @@ int sdl3vk_present_image(
     return present_common(
         (VkImage)vk_image, (int)source_width, (int)source_height, 0, generation,
         (VkImageLayout)source_layout, transitioned);
+}
+
+void sdl3vk_present_extent(uint32_t *out_w, uint32_t *out_h) {
+    if (out_w) *out_w = 0u;
+    if (out_h) *out_h = 0u;
+    if (!s_swap_ext.width || !s_swap_ext.height) return;
+    SrVkPresentRect rect;
+    int requested = sr_graphics_effective_aspect();
+    int effective = sr_widescreen_effective_present_aspect(
+        requested, s_swap_ext.width, s_swap_ext.height);
+    if (!sr_vk_present_rect_aspect(
+            s_swap_ext.width, s_swap_ext.height, effective, &rect)) {
+        return;
+    }
+    if (out_w) *out_w = rect.width;
+    if (out_h) *out_h = rect.height;
 }
 
 int sdl3vk_capture_next(const char *path) {

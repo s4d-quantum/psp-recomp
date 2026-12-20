@@ -50,6 +50,9 @@ int sr_widescreen_load_config_file(
 void sr_widescreen_extract_stage_name(
     const char *stage_dir, char *out, size_t out_size);
 
+void sr_widescreen_set_stage(const char *stage);
+const char *sr_widescreen_current_stage(void);
+
 float sr_widescreen_aspect_value(
     int aspect_mode, uint32_t out_w, uint32_t out_h);
 

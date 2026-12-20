@@ -30,6 +30,7 @@ const int FLAG_FOG = 8;
 const int FLAG_DEPTH_RANGE = 16;
 const int FLAG_CLEAR = 32;
 const int FLAG_NEAREST = 64;
+const int FLAG_SHARP_BILINEAR = 128;
 const int FLAG_COLOR_TEST = 512;
 const int FLAG_DITHER = 1024;
 const int FLAG_STENCIL = 2048;
@@ -369,12 +370,25 @@ ivec4 shade_source(out int source_depth, out int flags) {
             vec2 shifted_uv = uv + vec2(texture_offset_psp());
             bool nearest = (flags & FLAG_NEAREST) != 0;
             bool quantized = (flags & FLAG_PSP_SAMPLER) != 0;
-            vec4 texture_color = quantized
-                ? sample_texture_psp(uv, nearest, flags)
-                : texture(
-                      u_texture,
-                      shifted_uv / vec2(texture_dimensions_psp())) *
-                  255.0;
+            bool sharp_bilinear = (flags & FLAG_SHARP_BILINEAR) != 0;
+            vec4 texture_color;
+            if (quantized) {
+                texture_color = sample_texture_psp(uv, nearest, flags);
+            } else if (sharp_bilinear && !nearest) {
+                vec2 tex_dims = vec2(texture_dimensions_psp());
+                vec2 t = shifted_uv - vec2(0.5);
+                vec2 ti = floor(t);
+                vec2 tf = t - ti;
+                vec2 inv_fw = max(vec2(1.0) / max(fwidth(shifted_uv), vec2(1e-4)), vec2(1.0));
+                vec2 sharp_tf = clamp((tf - vec2(0.5)) * inv_fw + vec2(0.5), vec2(0.0), vec2(1.0));
+                texture_color = texture(
+                    u_texture,
+                    (ti + sharp_tf + vec2(0.5)) / tex_dims) * 255.0;
+            } else {
+                texture_color = texture(
+                    u_texture,
+                    shifted_uv / vec2(texture_dimensions_psp())) * 255.0;
+            }
             int texture_function = pc.config.x & 7;
             bool texture_rgba =
                 (flags & FLAG_TEXTURE_RGBA) != 0;

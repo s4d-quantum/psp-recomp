@@ -36,6 +36,7 @@ int  sdl3vk_present_image(
     void *vk_image, uint32_t source_width, uint32_t source_height,
     uint64_t generation, uint32_t source_layout, int *transitioned);
 int  sdl3vk_capture_next(const char *path);
+void sdl3vk_present_extent(uint32_t *out_w, uint32_t *out_h);
 double sdl3vk_last_gpu_ms(void);
 int  sdl3vk_last_gpu_sample(uint64_t *flip, double *milliseconds);
 

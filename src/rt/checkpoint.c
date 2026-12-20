@@ -8,6 +8,7 @@
 #include "platform.h"
 #include "recomp.h"
 #include "texrep.h"
+#include "ui_layout.h"
 #include "widescreen.h"
 
 #include "../../third_party/ppsspp_savedata/SHA1.h"
@@ -287,6 +288,7 @@ void sr_checkpoint_init(void) {
         snprintf(s_json_path, sizeof(s_json_path), "%s", json_path);
         s_active = 1;
         sr_widescreen_set_telemetry_active(1);
+        sr_ui_layout_set_telemetry_active(1);
     }
 
     const char *gpu = getenv("SR_GPU");
@@ -867,6 +869,75 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
         fprintf(f, "    \"last_aspect_ratio\": %.6f,\n", (double)ws.last_aspect_ratio);
         fprintf(f, "    \"cull_aabb_calls\": %llu,\n", (unsigned long long)ws.cull_aabb_calls);
         fprintf(f, "    \"cull_mismatched_proj\": %llu\n", (unsigned long long)ws.cull_mismatched_proj);
+        fputs("  },\n", f);
+    }
+
+    /* ui_layout */
+    {
+        static SrUiStats ui;
+        sr_ui_layout_get_stats(&ui);
+        double cov = ui.total_through_draws
+            ? (double)ui.classified_draws / (double)ui.total_through_draws
+            : 1.0;
+        const char *mode_name = ui.ui_scale_mode == 1
+            ? "integer"
+            : (ui.ui_scale_mode == 2 ? "sharp_bilinear" : "auto");
+        fputs("  \"ui_layout\": {\n", f);
+        fputs("    \"stage\": ", f);
+        if (ui.stage[0]) write_json_str(f, ui.stage);
+        else fputs("null", f);
+        fputs(",\n", f);
+        fputs("    \"layer_policy\": ", f);
+        write_json_str(f, sr_ui_policy_name(ui.layer_policy));
+        fputs(",\n", f);
+        fprintf(f, "    \"split_active\": %s,\n", ui.split_active ? "true" : "false");
+        fprintf(f, "    \"ui_scale\": %.4f,\n", (double)ui.ui_scale);
+        fputs("    \"ui_scale_mode\": ", f);
+        write_json_str(f, mode_name ? mode_name : "auto");
+        fputs(",\n", f);
+        fprintf(f, "    \"output_width\": %u,\n", ui.output_w);
+        fprintf(f, "    \"output_height\": %u,\n", ui.output_h);
+        fprintf(f, "    \"split_frames\": %llu,\n", (unsigned long long)ui.split_frames);
+        fprintf(f, "    \"total_through_draws\": %llu,\n", (unsigned long long)ui.total_through_draws);
+        fprintf(f, "    \"classified_draws\": %llu,\n", (unsigned long long)ui.classified_draws);
+        fprintf(f, "    \"unclassified_draws\": %llu,\n", (unsigned long long)ui.unclassified_draws);
+        fprintf(f, "    \"world_overlay_draws\": %llu,\n", (unsigned long long)ui.world_overlay_draws);
+        fprintf(f, "    \"fullscreen_fx_draws\": %llu,\n", (unsigned long long)ui.fullscreen_fx_draws);
+        fprintf(f, "    \"ui_pass_draws\": %llu,\n", (unsigned long long)ui.ui_pass_draws);
+        fprintf(f, "    \"coverage\": %.6f,\n", cov);
+        fputs("    \"regions\": {", f);
+        for (size_t i = 0; i < ui.region_hit_count; i++) {
+            if (i > 0) fputs(", ", f);
+            write_json_str(f, ui.region_hits[i].id);
+            fprintf(f, ": %llu", (unsigned long long)ui.region_hits[i].count);
+        }
+        fputs("},\n", f);
+        fputs("    \"draw_samples\": [\n", f);
+        for (size_t i = 0; i < ui.sample_count; i++) {
+            const SrUiDrawSample *ds = &ui.samples[i];
+            fputs("      {\"screen\": ", f);
+            write_json_str(f, ds->screen);
+            fputs(", \"region_id\": ", f);
+            write_json_str(f, ds->region_id);
+            fputs(", \"anchor\": ", f);
+            write_json_str(f, sr_ui_anchor_name(ds->anchor));
+            fputs(", \"layer\": ", f);
+            write_json_str(f, sr_ui_layer_name(ds->layer));
+            fprintf(f, ", \"classified\": %s", ds->classified ? "true" : "false");
+            fprintf(f, ", \"list_addr\": \"0x%08x\"", ds->list_addr);
+            fprintf(f, ", \"prim_type\": %d", ds->prim_type);
+            fprintf(f, ", \"textured\": %s", ds->textured ? "true" : "false");
+            fprintf(f, ", \"tex_fmt\": %u", ds->tex_fmt);
+            fputs(", \"tex_key\": ", f);
+            write_json_str(f, ds->tex_key);
+            fprintf(f, ", \"bbox\": [%.1f, %.1f, %.1f, %.1f]",
+                    (double)ds->min_x, (double)ds->min_y,
+                    (double)ds->max_x, (double)ds->max_y);
+            fprintf(f, ", \"count\": %llu}%s\n",
+                    (unsigned long long)ds->count,
+                    (i + 1 < ui.sample_count) ? "," : "");
+        }
+        fputs("    ]\n", f);
         fputs("  },\n", f);
     }
 

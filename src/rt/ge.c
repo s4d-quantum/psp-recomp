@@ -23,9 +23,12 @@
 #include "ge_patch_math.h"
 #include "ge_shared.h"
 #include "ge_tnl.h"
+#include "graphics_config.h"
 #include "perf_stats.h"
 #include "platform.h"
 #include "texrep.h"
+#include "ui_layout.h"
+#include "widescreen.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -1929,6 +1932,31 @@ static uint32_t prim_vtx_addr(uint32_t vbase, uint32_t ibase, int idxfmt, int i,
 
 static Vtx *s_through_vertex_cache;
 static size_t s_through_vertex_capacity;
+static Vtx *s_ui_sw_vertex_cache;
+static size_t s_ui_sw_vertex_capacity;
+
+static Vtx *ui_sw_transform_vertices(
+    const Vtx *src, int count, const SrUiTransform *tx, uint32_t comp_w) {
+    if (count <= 0) return NULL;
+    if ((size_t)count > s_ui_sw_vertex_capacity) {
+        size_t cap = s_ui_sw_vertex_capacity ? s_ui_sw_vertex_capacity : 256u;
+        while (cap < (size_t)count) cap *= 2u;
+        Vtx *grown = (Vtx *)realloc(s_ui_sw_vertex_cache, cap * sizeof(*grown));
+        if (!grown) return NULL;
+        s_ui_sw_vertex_cache = grown;
+        s_ui_sw_vertex_capacity = cap;
+    }
+    float inv_x = 480.0f / (float)comp_w;
+    for (int i = 0; i < count; i++) {
+        Vtx v = src[i];
+        float ox = 0.0f, oy = 0.0f;
+        sr_ui_layout_map_point(tx, v.x, v.y, &ox, &oy);
+        v.x = ox * inv_x;
+        v.y = oy;
+        s_ui_sw_vertex_cache[i] = v;
+    }
+    return s_ui_sw_vertex_cache;
+}
 
 static Vtx *cache_through_vertices(
     uint32_t vbase, uint32_t ibase, int idxfmt,
@@ -4872,6 +4900,96 @@ static void draw_prim(uint32_t op) {
             vbase, ibase, idxfmt, &vf, count);
         sr_perf_switch(decode_previous);
         texrep_note_prim_reach(vbase, ibase, idxfmt, &vf, count, cached);
+
+        const int telemetry_on = sr_ui_layout_telemetry_active();
+        const int req_aspect = sr_graphics_effective_aspect();
+        const char *ui_stage = sr_ui_layout_stage();
+        if (!ui_stage || !ui_stage[0]) ui_stage = sr_widescreen_current_stage();
+        float target_ar = SR_WS_NATIVE_ASPECT;
+        const int hor_plus_active = sr_widescreen_resolve_stage_aspect(
+            req_aspect, ui_stage, 0u, 0u, NULL, &target_ar);
+        const float ui_scale = sr_graphics_effective_ui_scale();
+        const int ui_scale_mode = sr_graphics_effective_ui_scale_mode();
+        const int ui_policy = sr_ui_layout_effective_policy();
+        const int split_active = sr_ui_layout_split_active(
+            hor_plus_active, ui_scale, ui_scale_mode);
+
+        SrUiClassification ui_cls;
+        int has_ui_cls = 0;
+        int saved_scis_x1 = ge.scis_x1, saved_scis_y1 = ge.scis_y1;
+        int saved_scis_x2 = ge.scis_x2, saved_scis_y2 = ge.scis_y2;
+        int scis_modified = 0;
+
+        if (!ge.clear && count > 0 && cached && (split_active || telemetry_on)) {
+            float min_x = cached[0].x, max_x = cached[0].x;
+            float min_y = cached[0].y, max_y = cached[0].y;
+            for (int i = 1; i < count; i++) {
+                if (cached[i].x < min_x) min_x = cached[i].x;
+                if (cached[i].x > max_x) max_x = cached[i].x;
+                if (cached[i].y < min_y) min_y = cached[i].y;
+                if (cached[i].y > max_y) max_y = cached[i].y;
+            }
+            char key_buf[64];
+            key_buf[0] = '\0';
+            if (ge.tex_enable && (g_sr_texrep_active || telemetry_on) &&
+                (ge.tex_addr & 0x0f000000u) != 0x04000000u) {
+                SrTexRepKey tkey;
+                if (sr_texrep_compute_key(&ge, &tkey)) {
+                    sr_texrep_format_key(&tkey, key_buf, sizeof(key_buf));
+                }
+            }
+            uint32_t cur_list_addr = ge_debug_context().list_addr;
+            sr_ui_layout_classify(
+                ui_stage, cur_list_addr, key_buf, ge.tex_enable, type,
+                ge.tex_fmt, min_x, min_y, max_x, max_y, &ui_cls);
+            has_ui_cls = 1;
+
+            uint32_t fba = ge_fb_addr() & 0x001fffffu;
+            int is_display_fb = (fba == 0x00000000u || fba == 0x00044000u);
+            int routed_ui = split_active && is_display_fb &&
+                            ui_cls.layer != SR_UI_LAYER_WORLD_OVERLAY;
+
+            if (telemetry_on) {
+                sr_ui_layout_note_runtime_config(
+                    split_active, ui_policy, ui_scale, ui_scale_mode);
+                sr_ui_layout_record_draw(
+                    &ui_cls, cur_list_addr, key_buf, ge.tex_enable, type,
+                    ge.tex_fmt, min_x, min_y, max_x, max_y, routed_ui);
+            }
+            if (routed_ui) {
+                sr_ui_layout_set_current_draw(&ui_cls);
+                if (!s_backend) {
+                    uint32_t comp_w = (uint32_t)lroundf(272.0f * target_ar);
+                    uint32_t comp_h = 272u;
+                    if (comp_w < 272u) comp_w = 272u;
+                    SrUiTransform tx;
+                    sr_ui_layout_compute_transform(
+                        &ui_cls, comp_w, comp_h, ui_scale, ui_scale_mode, &tx);
+                    Vtx *tv = ui_sw_transform_vertices(cached, count, &tx, comp_w);
+                    if (tv) {
+                        cached = tv;
+                        int sx, sy, sw, sh;
+                        sr_ui_layout_map_scissor(
+                            &tx, ge.scis_x1, ge.scis_y1, ge.scis_x2, ge.scis_y2,
+                            comp_w, comp_h, &sx, &sy, &sw, &sh);
+                        float inv_x = 480.0f / (float)comp_w;
+                        ge.scis_x1 = (int)floorf((float)sx * inv_x);
+                        ge.scis_y1 = sy;
+                        ge.scis_x2 = (int)ceilf((float)(sx + sw) * inv_x) - 1;
+                        ge.scis_y2 = sy + sh - 1;
+                        scis_modified = 1;
+                    }
+                    {
+                        static uint32_t s_ui_sw_last_frame = UINT32_MAX;
+                        if (s_ge_frame != s_ui_sw_last_frame) {
+                            s_ui_sw_last_frame = s_ge_frame;
+                            sr_ui_layout_note_split_frame(comp_w, comp_h);
+                        }
+                    }
+                }
+            }
+        }
+
         if (type == 0) {           /* points */
             for (int i = 0; i < count; i++) {
                 Vtx a;
@@ -4940,6 +5058,15 @@ static void draw_prim(uint32_t op) {
                         p0.x,p0.y,p1.x,p1.y,p0.u,p0.v,p1.u,p1.v,ge.tex_addr,ge.tex_w,ge.tex_h,ge.tex_fmt,ge.tex_bufw); }
                 fill_sprite(&p0,&p1,0);
             }
+        }
+        if (scis_modified) {
+            ge.scis_x1 = saved_scis_x1;
+            ge.scis_y1 = saved_scis_y1;
+            ge.scis_x2 = saved_scis_x2;
+            ge.scis_y2 = saved_scis_y2;
+        }
+        if (has_ui_cls) {
+            sr_ui_layout_set_current_draw(NULL);
         }
         return;
     }

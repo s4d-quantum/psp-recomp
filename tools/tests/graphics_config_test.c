@@ -506,6 +506,8 @@ int main(void) {
 
         sr_graphics_config_defaults(&parsed);
         parsed.aspect_mode = SR_GRAPHICS_ASPECT_4_3;
+        parsed.ui_scale = 1.75f;
+        parsed.ui_scale_mode = SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR;
         check_true(
             "set_live valid config",
             sr_graphics_config_set_live(&parsed, error, sizeof(error)));
@@ -527,6 +529,29 @@ int main(void) {
         check_true(
             "clear SR_ASPECT_MODE env",
             sr_test_set_env("SR_ASPECT_MODE", NULL));
+        check_u32(
+            "ui_scale_mode_from_name auto",
+            (uint32_t)sr_graphics_ui_scale_mode_from_name("auto"),
+            SR_GRAPHICS_UI_SCALE_AUTO);
+        check_u32(
+            "ui_scale_mode_from_name integer",
+            (uint32_t)sr_graphics_ui_scale_mode_from_name("integer"),
+            SR_GRAPHICS_UI_SCALE_INTEGER);
+        check_u32(
+            "ui_scale_mode_from_name sharp_bilinear",
+            (uint32_t)sr_graphics_ui_scale_mode_from_name("sharp_bilinear"),
+            SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR);
+        check_true(
+            "ui_scale_mode_from_name invalid",
+            sr_graphics_ui_scale_mode_from_name("bogus") < 0);
+        check_true(
+            "effective_ui_scale live override",
+            sr_graphics_effective_ui_scale() > 1.74f &&
+            sr_graphics_effective_ui_scale() < 1.76f);
+        check_u32(
+            "effective_ui_scale_mode live override",
+            (uint32_t)sr_graphics_effective_ui_scale_mode(),
+            SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR);
     }
     check_true(
         "set scale override",

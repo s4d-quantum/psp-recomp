@@ -419,6 +419,21 @@ void sr_widescreen_extract_stage_name(
     out[len] = '\0';
 }
 
+void sr_widescreen_set_stage(const char *stage) {
+    if (!s_initialized) sr_widescreen_init();
+    if (!stage || !stage[0]) {
+        s_stats.stage[0] = '\0';
+        s_stats.stage_policy = s_default_policy;
+        return;
+    }
+    snprintf(s_stats.stage, sizeof(s_stats.stage), "%s", stage);
+    s_stats.stage_policy = sr_widescreen_stage_policy(stage);
+}
+
+const char *sr_widescreen_current_stage(void) {
+    return s_stats.stage;
+}
+
 float sr_widescreen_aspect_value(
     int aspect_mode, uint32_t out_w, uint32_t out_h) {
     switch (aspect_mode) {

@@ -124,6 +124,9 @@ const char *sr_graphics_aspect_name(int aspect_mode);
 int sr_graphics_aspect_from_name(const char *name);
 int sr_graphics_effective_aspect(void);
 const char *sr_graphics_ui_scale_mode_name(int ui_scale_mode);
+int sr_graphics_ui_scale_mode_from_name(const char *name);
+float sr_graphics_effective_ui_scale(void);
+int sr_graphics_effective_ui_scale_mode(void);
 const char *sr_graphics_input_mode_name(int input_mode);
 int sr_graphics_config_set_live(
     const SrGraphicsConfig *config, char *error, size_t error_size);
