@@ -529,6 +529,22 @@ void sr_checkpoint_on_present(
         }
         entry->state_ram_valid[i] = ok;
     }
+
+    /* SR_RAM_SNAP_DIR: dump guest user RAM at each checkpoint for offline RE diffs. */
+    const char *snap_dir = getenv("SR_RAM_SNAP_DIR");
+    if (snap_dir && snap_dir[0]) {
+        const size_t snap_size = 0x01800000u;
+        char snap_path[1024];
+        int len = snprintf(snap_path, sizeof(snap_path), "%s/ram_%u.bin", snap_dir, present);
+        FILE *snap = NULL;
+        if (len > 0 && (size_t)len < sizeof(snap_path)) snap = fopen(snap_path, "wb");
+        size_t written = snap ? fwrite(SR_HOST(0x08800000u), 1, snap_size, snap) : 0u;
+        int closed = snap ? fclose(snap) == 0 : 0;
+        if (written == snap_size && closed)
+            fprintf(stderr, "checkpoint: wrote RAM snapshot %s\n", snap_path);
+        else
+            fprintf(stderr, "checkpoint: RAM snapshot failed for %s\n", snap_path);
+    }
 }
 
 void sr_checkpoint_note_module(
