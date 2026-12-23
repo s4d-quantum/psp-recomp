@@ -114,6 +114,7 @@ typedef struct SrInputConfig {
     double aim_curve;
     int aim_invert_x;
     int aim_invert_y;
+    int pointer_enabled;   /* mouse drives the game's own cursors (pointer_input.h) */
 } SrInputConfig;
 
 typedef int (*SrInputDownFn)(void *context, int value);
@@ -156,6 +157,7 @@ uint32_t sr_input_gamepad_sticks(
     uint8_t *ly);
 void sr_input_gamepad_disconnected(void);
 int sr_input_twin_stick_enabled(void);
+int sr_input_pointer_enabled(void);
 int sr_input_twin_stick_aim(float *x, float *y);
 const SrInputConfig *sr_input_config_get(void);
 const char *sr_input_action_name(int action);

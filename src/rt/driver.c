@@ -29,6 +29,7 @@
 #include "recomp.h"
 #include "settings_path.h"
 #include "startup_check.h"
+#include "pointer_input.h"
 #include "ui_layout.h"
 #include "widescreen.h"
 
@@ -281,6 +282,8 @@ static void set_environment(const char *name, const char *value) {
  *   --ui-scale <float>   UI scale multiplier 0.50..4.00 (SR_UI_SCALE)
  *   --ui-scale-mode <m>  UI scaling mode: auto|integer|sharp_bilinear (SR_UI_SCALE_MODE)
  *   --ui-layer <policy>  split UI layer: auto|on|off (SR_UI_LAYER)
+ *   --mouse <file>       deterministic mouse script, see pointer_input.h
+ *   --mouse-control <m>  mouse drives the game's cursors: on|off (SR_POINTER)
  *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
@@ -307,7 +310,9 @@ static int take_player_options(
                           strcmp(name, "--ui-layout") == 0 ||
                           strcmp(name, "--ui-scale") == 0 ||
                           strcmp(name, "--ui-scale-mode") == 0 ||
-                          strcmp(name, "--ui-layer") == 0;
+                          strcmp(name, "--ui-layer") == 0 ||
+                          strcmp(name, "--mouse") == 0 ||
+                          strcmp(name, "--mouse-control") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -405,6 +410,18 @@ static int take_player_options(
                     return -1;
                 }
                 set_environment("SR_UI_LAYER", value);
+            } else if (strcmp(name, "--mouse") == 0) {
+                char error[256];
+                if (!sr_pointer_script_load(value, error, sizeof(error))) {
+                    fprintf(stderr, "--mouse %s: %s\n", value, error);
+                    return -1;
+                }
+            } else if (strcmp(name, "--mouse-control") == 0) {
+                if (strcmp(value, "on") != 0 && strcmp(value, "off") != 0) {
+                    fprintf(stderr, "invalid --mouse-control value '%s' (expected on|off)\n", value);
+                    return -1;
+                }
+                set_environment("SR_POINTER", value[1] == 'n' ? "1" : "0");
             }
             continue;
         }

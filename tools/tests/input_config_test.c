@@ -107,6 +107,7 @@ int main(void) {
     check_u32("disabled twin stick uses movement y", ly, 37);
 
     sr_input_config_defaults(&config);
+    check_true("pointer control is on by default", config.pointer_enabled);
     sr_input_config_apply_twin_stick_defaults(&config);
     check_true("twin stick preset enables mode", config.twin_stick_enabled);
     check_true(
@@ -138,6 +139,7 @@ int main(void) {
         "analog.deadzone = 0.25\n"
         "analog.curve = 2.0\n"
         "analog.invert_y = true\n"
+        "pointer.enabled = false\n"
         "twin_stick.enabled = true\n"
         "movement.deadzone = 0.0\n"
         "movement.curve = 1.0\n"
@@ -150,6 +152,7 @@ int main(void) {
     check_true(
         "parse custom config",
         sr_input_config_parse(&config, custom, error, sizeof(error)));
+    check_true("pointer control can be switched off", !config.pointer_enabled);
     memset(keys, 0, sizeof(keys));
     memset(mouse, 0, sizeof(mouse));
     memset(pad, 0, sizeof(pad));

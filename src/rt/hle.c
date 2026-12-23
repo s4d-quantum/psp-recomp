@@ -22,6 +22,7 @@
 #include "graphics_config.h"
 #include "input_config.h"
 #include "input_script.h"
+#include "pointer_input.h"
 #include "iso.h"
 #include "kzl_twinstick.h"
 #include "memstick_state.h"
@@ -2940,6 +2941,7 @@ static uint32_t h_CtrlButtons(void) {
      * window environment no key is ever pressed, so without the pulse the intro movie never gets
      * its START and loops forever. SR_NOINPUT disables the pulse for a neutral pad. */
     uint32_t keys = gui_on() ? gui_buttons() : 0;
+    static int player_present;   /* someone is at the keyboard or mouse */
     /* SR_PADSCRIPT=<file>: v3 uses PPSSPP vblanks and runtime presentations so turbo-mode
      * scheduler timing cannot make runtime inputs expire before a screen appears. Legacy
      * three-column scripts and v2 continue to use runtime vblanks. */
@@ -3041,8 +3043,10 @@ static uint32_t h_CtrlButtons(void) {
     }
 #endif
     /* The fallback auto-START pulse only advances the intro/attract in unattended runs. A real
-     * controller suppresses it so a phantom START cannot open the pause menu later. */
-    if (gui_pad_present()) return keys;
+     * controller suppresses it so a phantom START cannot open the pause menu later.
+     * The same goes for a player who has pressed a key or a mouse button. */
+    if (keys || sr_pointer_used()) player_present = 1;
+    if (gui_pad_present() || player_present) return keys;
     /* Pulse START only, briefly, on a slow cadence to skip the (minutes-long) intro movie and the
      * "press start" prompt. Pressing CROSS/CIRCLE as well drove the menus into bad states (it
      * confirmed things the game was not ready for); START alone advances the intro without that.
@@ -3152,7 +3156,7 @@ void sr_ctrl_sample(void) {
             ly = scripted_ly;
         }
     }
-    s_ctrl_ring[s_ctrl_w].btn = h_CtrlButtons();
+    s_ctrl_ring[s_ctrl_w].btn = sr_pointer_sample(s_present_count, h_CtrlButtons());
     s_ctrl_ring[s_ctrl_w].lx = lx;
     s_ctrl_ring[s_ctrl_w].ly = ly;
     s_ctrl_w = (s_ctrl_w + 1) % CTRL_RING;

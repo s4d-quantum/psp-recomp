@@ -30,6 +30,7 @@
 #include "../graphics_config.h"
 #include "../platform.h"
 #include "../recomp.h"
+#include "../pointer_input.h"
 #include "../settings_overlay_state.h"
 #include "../widescreen.h"
 #include "../window_mode.h"
@@ -511,6 +512,7 @@ void sdl3vk_set_system_suspended(int suspended) {
 
 static void clear_input_state(void) {
     s_buttons = 0;
+    sr_pointer_host_clear();
     s_lx = 128;
     s_ly = 128;
     sr_input_gamepad_disconnected();
@@ -1102,6 +1104,38 @@ static int apply_overlay_live_changes(uint32_t displayw, uint32_t displayh) {
     return 1;
 }
 
+/* The part of the swapchain that shows the game (the rest is letterbox). */
+static int present_rect(SrVkPresentRect *rect) {
+    int effective;
+    if (!s_swap_ext.width || !s_swap_ext.height) return 0;
+    effective = sr_widescreen_effective_present_aspect(
+        sr_graphics_effective_aspect(), s_swap_ext.width, s_swap_ext.height);
+    return sr_vk_present_rect_aspect(
+        s_swap_ext.width, s_swap_ext.height, effective, rect);
+}
+
+static void pointer_motion(float window_x, float window_y) {
+    SrVkPresentRect rect;
+    int window_w = 0, window_h = 0;
+    float u, v;
+    if (!present_rect(&rect) || !SDL_GetWindowSize(s_win, &window_w, &window_h) ||
+        window_w <= 0 || window_h <= 0)
+        return;
+    u = (window_x * (float)s_swap_ext.width / (float)window_w - (float)rect.x) /
+        (float)rect.width;
+    v = (window_y * (float)s_swap_ext.height / (float)window_h - (float)rect.y) /
+        (float)rect.height;
+    sr_pointer_host_motion(
+        u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f, u, v, rect.width, rect.height);
+}
+
+/* While the pointer drives the game, its two buttons must not also press bound pad buttons. */
+static int mouse_binding_down(void *context, int button) {
+    if ((button == SR_MOUSE_LEFT || button == SR_MOUSE_RIGHT) && sr_pointer_active())
+        return 0;
+    return sr_input_sdl_mouse_down(context, button);
+}
+
 static void poll_input(int *quit, int *redraw) {
     SDL_Event ev;
     if (SDL_GetAtomicInt(&s_terminate_requested))
@@ -1168,6 +1202,20 @@ static void poll_input(int *quit, int *redraw) {
                 *redraw = 1;
             }
             break;
+        case SDL_EVENT_MOUSE_MOTION:
+            pointer_motion(ev.motion.x, ev.motion.y);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            pointer_motion(ev.button.x, ev.button.y);
+            if (ev.button.button == SDL_BUTTON_LEFT)
+                sr_pointer_host_press(SR_POINTER_LEFT);
+            else if (ev.button.button == SDL_BUTTON_RIGHT)
+                sr_pointer_host_press(SR_POINTER_RIGHT);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            sr_pointer_host_wheel(
+                ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev.wheel.y : ev.wheel.y);
+            break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             log_window_metrics("drawable changed");
             break;
@@ -1231,9 +1279,10 @@ static void poll_input(int *quit, int *redraw) {
         &s_overlay, sr_vk_imgui_want_capture_keyboard());
     int block_mouse = sr_overlay_state_blocks_mouse(
         &s_overlay, sr_vk_imgui_want_capture_mouse());
+    if (block_mouse) sr_pointer_host_clear();
     s_buttons = sr_input_buttons(
         block_kb ? NULL : sr_input_sdl_key_down, (void *)k,
-        block_mouse ? NULL : sr_input_sdl_mouse_down, &mouse,
+        block_mouse ? NULL : mouse_binding_down, &mouse,
         s_pad ? sr_input_sdl_pad_down : NULL, s_pad);
     int key_x = 0, key_y = 0;
     if (!block_kb) {
@@ -1725,13 +1774,7 @@ void sdl3vk_present_extent(uint32_t *out_w, uint32_t *out_h) {
     if (out_h) *out_h = 0u;
     if (!s_swap_ext.width || !s_swap_ext.height) return;
     SrVkPresentRect rect;
-    int requested = sr_graphics_effective_aspect();
-    int effective = sr_widescreen_effective_present_aspect(
-        requested, s_swap_ext.width, s_swap_ext.height);
-    if (!sr_vk_present_rect_aspect(
-            s_swap_ext.width, s_swap_ext.height, effective, &rect)) {
-        return;
-    }
+    if (!present_rect(&rect)) return;
     if (out_w) *out_w = rect.width;
     if (out_h) *out_h = rect.height;
 }

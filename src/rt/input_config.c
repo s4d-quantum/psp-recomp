@@ -39,6 +39,7 @@ enum {
     SETTING_AIM_CURVE,
     SETTING_AIM_INVERT_X,
     SETTING_AIM_INVERT_Y,
+    SETTING_POINTER_ENABLED,
 };
 
 #define PSP_CTRL_UP 0x0010u
@@ -205,6 +206,7 @@ void sr_input_config_defaults(SrInputConfig *config) {
     config->aim_curve = 1.0;
     config->aim_invert_x = 0;
     config->aim_invert_y = 0;
+    config->pointer_enabled = 1;
 }
 
 void sr_input_config_apply_twin_stick_defaults(SrInputConfig *config) {
@@ -501,6 +503,8 @@ int sr_input_config_parse(
             setting = SETTING_AIM_INVERT_X;
         } else if (text_equal(name, "aim.invert_y")) {
             setting = SETTING_AIM_INVERT_Y;
+        } else if (text_equal(name, "pointer.enabled")) {
+            setting = SETTING_POINTER_ENABLED;
         }
         if (setting < 0) {
             set_error(error, error_size, line_number, "unknown setting", name);
@@ -522,7 +526,8 @@ int sr_input_config_parse(
             text_equal(name, "twin_stick.enabled") ||
             text_equal(name, "movement.invert_y") ||
             text_equal(name, "aim.invert_x") ||
-            text_equal(name, "aim.invert_y")) {
+            text_equal(name, "aim.invert_y") ||
+            text_equal(name, "pointer.enabled")) {
             int parsed;
             if (text_equal(value, "true") || strcmp(value, "1") == 0)
                 parsed = 1;
@@ -542,6 +547,8 @@ int sr_input_config_parse(
                 config->movement_invert_y = parsed;
             else if (text_equal(name, "aim.invert_x"))
                 config->aim_invert_x = parsed;
+            else if (text_equal(name, "pointer.enabled"))
+                config->pointer_enabled = parsed;
             else
                 config->aim_invert_y = parsed;
         } else {
@@ -879,10 +886,13 @@ static int write_config(FILE *file, const SrInputConfig *config) {
             file,
             "analog.deadzone = %.6g\n"
             "analog.curve = %.6g\n"
-            "analog.invert_y = %s\n",
+            "analog.invert_y = %s\n"
+            "# Mouse moves the game's own cursors; left and right buttons are then OK and cancel\n"
+            "pointer.enabled = %s\n",
             config->deadzone,
             config->curve,
-            config->invert_y ? "true" : "false") <= 0) {
+            config->invert_y ? "true" : "false",
+            config->pointer_enabled ? "true" : "false") <= 0) {
         return 0;
     }
 #if SR_ENABLE_KZL_TWIN_STICK
@@ -990,7 +1000,8 @@ static int is_legacy_default_config(const SrInputConfig *config) {
            config->aim_deadzone == legacy.aim_deadzone &&
            config->aim_curve == legacy.aim_curve &&
            config->aim_invert_x == legacy.aim_invert_x &&
-           config->aim_invert_y == legacy.aim_invert_y;
+           config->aim_invert_y == legacy.aim_invert_y &&
+           config->pointer_enabled == legacy.pointer_enabled;
 }
 
 static int is_default_config(const SrInputConfig *config) {
@@ -1020,7 +1031,8 @@ static int is_default_config(const SrInputConfig *config) {
            config->aim_deadzone == defaults.aim_deadzone &&
            config->aim_curve == defaults.aim_curve &&
            config->aim_invert_x == defaults.aim_invert_x &&
-           config->aim_invert_y == defaults.aim_invert_y;
+           config->aim_invert_y == defaults.aim_invert_y &&
+           config->pointer_enabled == defaults.pointer_enabled;
 }
 
 int sr_input_init(void) {
@@ -1151,6 +1163,10 @@ uint32_t sr_input_gamepad_sticks(
 
 void sr_input_gamepad_disconnected(void) {
     memset(&s_twin_stick_state, 0, sizeof(s_twin_stick_state));
+}
+
+int sr_input_pointer_enabled(void) {
+    return !s_initialized || s_config.pointer_enabled;
 }
 
 int sr_input_twin_stick_enabled(void) {

@@ -291,6 +291,7 @@ gamepad.l = left_shoulder, left_trigger
 analog.deadzone = 0.24
 analog.curve = 1.0
 analog.invert_y = false
+pointer.enabled = true
 twin_stick.enabled = false
 movement.deadzone = 0.24
 movement.curve = 1.0
@@ -299,6 +300,26 @@ aim.deadzone = 0.24
 aim.curve = 1.0
 aim.invert_x = false
 aim.invert_y = false
+```
+
+### Pointer control
+
+A target can register a pointer handler (`src/rt/pointer_input.h`). It is called
+once per controller sample with the mouse position inside the game picture, the
+button presses and the wheel, and returns the pad buttons the game should see.
+While `pointer.enabled = true` and a handler is registered, the left and right
+mouse buttons go to the handler instead of their `mouse.*` bindings. Without a
+handler nothing changes.
+
+`--mouse-control on|off` (or `SR_POINTER=1|0`) overrides the setting.
+`--mouse <file>` replays pointer events by presentation number, in 480x272
+units of the picture:
+
+```text
+# psp-recomp mouse script v1
+2860 move 201 250
+2930 left
+3180 wheel -1
 ```
 
 ### Optional Killzone: Liberation twin-stick extension
