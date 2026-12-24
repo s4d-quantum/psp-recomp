@@ -279,8 +279,17 @@ static int take_player_options(
                 } else if (strcmp(value, "vulkan") == 0 || strcmp(value, "vk") == 0) {
                     set_environment("SR_GPU", "vk");
                     if (renderer) *renderer = "vk";
+#ifdef _WIN32
+                } else if (strcmp(value, "d3d12") == 0) {
+                    set_environment("SR_GPU", "d3d12");
+                    if (renderer) *renderer = "d3d12";
+                } else {
+                    fprintf(stderr, "invalid --renderer value '%s' "
+                            "(expected d3d12|software|sw|vulkan|vk)\n", value);
+#else
                 } else {
                     fprintf(stderr, "invalid --renderer value '%s' (expected software|sw|vulkan|vk)\n", value);
+#endif
                     return -1;
                 }
             } else if (strcmp(name, "--max-presents") == 0) {
@@ -434,6 +443,10 @@ int main(int argc, char **argv) {
 
     argc = take_player_options(argc, argv, &log_path, &headless, &renderer);
     if (argc < 0) return 2;
+    if (headless && strcmp(renderer, "d3d12") == 0) {
+        fprintf(stderr, "--headless needs --renderer software or vulkan\n");
+        return 2;
+    }
     sr_checkpoint_init();
     sr_texrep_init();
     sr_widescreen_init();
@@ -479,7 +492,8 @@ int main(int argc, char **argv) {
             result = sr_input_settings_show(
                 SR_GAME_TITLE " Controller", 1);
             if (result < 0) return 2;
-            if (result != SR_INPUT_SETTINGS_LAUNCH) return 0;
+            /* A launcher script starts the game itself, with the player's options. */
+            if (result != SR_INPUT_SETTINGS_LAUNCH || getenv("SR_CONFIGURE_ONLY")) return 0;
             configured_launch = 1;
 #ifdef __APPLE__
             result = sr_macos_ensure_iso(SR_GAME_TITLE);
