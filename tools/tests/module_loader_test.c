@@ -674,6 +674,7 @@ static void test_native_module_policy(void) {
         "test-native",
         native_entries,
         1,
+        NULL,
     };
     SrModulePolicyEntry policy = {
         "test/testmod.prx",
@@ -715,6 +716,32 @@ static void test_native_module_policy(void) {
     CHECK(s_modules[0].native_dispatch == &native_table);
     CHECK(sr_lookup(TEST_BASE) == native_module_entry);
     CHECK(sr_module_unload(uid) == uid);
+
+    /* A relocatable table follows the module to any address; a second copy is interpreted. */
+    static const uint32_t words[] = {0};
+    static const uint8_t kinds[] = {0};
+    static uint32_t delta;
+    static const SrCodeImage code = {TEST_BASE + 0x4000u, 1, words, kinds, &delta};
+    static const SrDispatchEntry movable_entries[] = {
+        {TEST_BASE + 0x4000u, native_module_entry},
+    };
+    static const SrDispatchTable movable = {"test-movable", movable_entries, 1, &code};
+    policy.native_dispatch = &movable;
+    policy.native_base = TEST_BASE + 0x4000u;
+    reset_runtime();
+    sr_module_set_policy(&policy, 1);
+    uid = sr_module_load_image(fixture, sizeof(fixture), "test/testmod.prx");
+    CHECK(s_modules[0].native_dispatch == &movable);
+    CHECK(sr_lookup(TEST_BASE) == native_module_entry);
+    uint32_t second =
+        sr_module_load_image(fixture, sizeof(fixture), "test/testmod.prx");
+    CHECK((int32_t)second > 0 && s_modules[1].base != TEST_BASE);
+    CHECK(s_modules[1].native_dispatch == NULL);
+    CHECK(sr_lookup(TEST_BASE) == native_module_entry);
+    CHECK(sr_lookup(s_modules[1].base) == NULL);
+    CHECK(sr_module_unload(uid) == uid);
+    CHECK(sr_lookup(TEST_BASE) == NULL);
+    CHECK(sr_module_unload(second) == second);
 }
 
 int main(void) {

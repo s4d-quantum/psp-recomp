@@ -136,11 +136,34 @@ typedef struct SrDispatchEntry {
     uint32_t address;
     RecompFn function;
 } SrDispatchEntry;
+/* What a module generated with codegen.py --relocatable must look like in memory. Its native code
+ * works at any load address: `delta` is that address minus `base`, set on activation. */
+typedef struct SrCodeImage {
+    uint32_t base;            /* load address the code was generated for */
+    uint32_t count;           /* words from base on */
+    const uint32_t *words;    /* after relocation and the title's own linking, at base */
+    const uint8_t *kinds;     /* relocation type of each word the loader rewrites, else 0 */
+    uint32_t *delta;
+} SrCodeImage;
+typedef struct SrCodeRange {
+    uint32_t start, end;      /* addresses at SrCodeImage.base */
+} SrCodeRange;
 typedef struct SrDispatchTable {
     const char *name;
     const SrDispatchEntry *entries;
     uint32_t count;
+    const SrCodeImage *code;  /* NULL: only valid at the addresses in entries */
 } SrDispatchTable;
+/* Changes whenever loaded code may have changed: relocatable functions compare themselves with
+ * memory once per value. The PSP sees rewritten code after a cache flush, not before. */
+extern uint32_t sr_code_epoch;
+void     sr_code_changed(void);
+void     sr_code_range_changed(uint32_t address, uint32_t size);  /* only if it holds such code */
+int      sr_code_matches(
+             const SrCodeImage *code, const SrCodeRange *ranges, uint32_t count);
+#define SR_CODE_R32(a)  (*(const uint32_t *)SR_HOST(a))
+#define SR_CODE_ZIMM(a) (SR_CODE_R32(a) & 0xffffu)
+#define SR_CODE_SIMM(a) ((uint32_t)(int32_t)(int16_t)SR_CODE_R32(a))
 typedef enum SrInterpStopReason {
     SR_INTERP_RETURNED = 0,
     SR_INTERP_SYSCALL,
@@ -159,7 +182,9 @@ typedef struct SrInterpStop {
 } SrInterpStop;
 void     sr_set_dispatch_table(const SrDispatchEntry *entries, uint32_t count);
 int      sr_activate_dispatch_table(const SrDispatchTable *table);
+int      sr_activate_dispatch_table_at(const SrDispatchTable *table, uint32_t base);
 int      sr_deactivate_dispatch_table(const SrDispatchTable *table);
+int      sr_dispatch_table_active(const SrDispatchTable *table);
 void     sr_disable_native_function(RecompFn function);
 RecompFn sr_lookup(uint32_t addr);
 const char *sr_interpreter_module(uint32_t addr);

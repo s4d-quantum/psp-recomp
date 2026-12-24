@@ -395,6 +395,12 @@ static uint32_t h_SysClock2USec(CpuState *s) {
     return 0;
 }
 static uint32_t h_ok(CpuState *s) { (void)s; return 0; }
+/* There is no cache here, but a flush is when code written by the title becomes visible. */
+static uint32_t h_cache_flush_all(CpuState *s) { (void)s; sr_code_changed(); return 0; }
+static uint32_t h_cache_flush_range(CpuState *s) {
+    sr_code_range_changed(s->r[4], s->r[5]);
+    return 0;
+}
 
 /* ...CB variants: the same wait, with the thread's notified callbacks run during it. */
 static uint32_t with_callbacks(CpuState *s, HleFn fn) {
@@ -5440,10 +5446,10 @@ void sr_hle_init(void) {
     sr_hle_register(0x27cc57f0, "sceKernelLibcTime", h_LibcTime);
     sr_hle_register(0x71ec4271, "sceKernelLibcGettimeofday", h_LibcGettimeofday);
     /* cache / misc UtilsForUser: no-ops are fine without a real cache. */
-    sr_hle_register(0x79d1c3fa, "sceKernelDcacheWritebackAll", h_ok);
-    sr_hle_register(0x3ee30821, "sceKernelDcacheWritebackRange", h_ok);
-    sr_hle_register(0x34b9fa9e, "sceKernelDcacheWritebackInvalidateRange", h_ok);
-    sr_hle_register(0xb435dec5, "sceKernelDcacheWritebackInvalidateAll", h_ok);
+    sr_hle_register(0x79d1c3fa, "sceKernelDcacheWritebackAll", h_cache_flush_all);
+    sr_hle_register(0x3ee30821, "sceKernelDcacheWritebackRange", h_cache_flush_range);
+    sr_hle_register(0x34b9fa9e, "sceKernelDcacheWritebackInvalidateRange", h_cache_flush_range);
+    sr_hle_register(0xb435dec5, "sceKernelDcacheWritebackInvalidateAll", h_cache_flush_all);
     sr_hle_register(0x37fb5c42, "sceKernelGetGPI", h_ok);
     sr_hle_register(0x6ad345d7, "sceKernelSetGPO", h_ok);
     /* Stdio std handles. */

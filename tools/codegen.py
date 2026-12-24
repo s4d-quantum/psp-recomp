@@ -32,6 +32,14 @@ JAL_NEXT = set()
 HOST_FUNCTIONS = {}
 INSTRUCTION_HOOKS = {}
 
+# --relocatable: code address -> relocation type for every word the module loader rewrites, or
+# None for code generated for one fixed base. Relocatable code adds `_d` (load address minus the
+# address it was generated for) to its own addresses and reads relocated operands from the loaded
+# instruction, so one copy serves every load address.
+CODE_SITES = None
+R_MIPS_26, R_MIPS_HI16, R_MIPS_LO16 = 4, 5, 6
+_live_operand = None    # address expression of the instruction simm()/zimm() must read
+
 R = lambda i: "0u" if i == 0 else f"SR_GPR(s, {i})"       # cached in release, direct in trace
 F = lambda i: f"s->f[{i}]"
 FI = lambda i: f"s->fi[{i}]"
@@ -42,7 +50,60 @@ def function_symbol(address, symbol_prefix=""):
     return f"{prefix}f_{address:08x}"
 
 
-def emit_dispatch_table(addresses, imports=None, symbol_prefix=""):
+def code_address(address, delta="_d"):
+    """C expression for an address inside the module being generated."""
+    literal = f"0x{address & 0xFFFFFFFF:08x}u"
+    return literal if CODE_SITES is None else f"({literal} + {delta})"
+
+
+def code_word(address, word):
+    """C expression for the instruction word at an address, as the trace reports it."""
+    if CODE_SITES is not None and address in CODE_SITES:
+        return f"SR_CODE_R32({code_address(address)})"
+    return f"0x{word:08x}u"
+
+
+def code_ranges(addresses):
+    """Sorted instruction addresses -> [first, end) runs."""
+    ranges = []
+    for address in sorted(addresses):
+        if ranges and ranges[-1][1] == address:
+            ranges[-1][1] = address + 4
+        else:
+            ranges.append([address, address + 4])
+    return ranges
+
+
+def emit_code_image(elf, base, ranges, symbol_prefix):
+    """The words a relocatable module must have in memory for its native code to be valid."""
+    end = max(hi for _, hi in ranges)
+    addresses = range(base, end, 4)
+    words = [read32(elf, address) or 0 for address in addresses]
+    kinds = [CODE_SITES.get(address, 0) for address in addresses]
+
+    def rows(values, form, width):
+        return [
+            "    " + " ".join(form.format(v) for v in values[i:i + width])
+            for i in range(0, len(values), width)
+        ]
+
+    return [
+        f"uint32_t {symbol_prefix}_delta;",
+        f"static const uint32_t s_{symbol_prefix}_code_words[] = {{",
+        *rows(words, "0x{:08x}u,", 8),
+        "};",
+        f"static const uint8_t s_{symbol_prefix}_code_kinds[] = {{",
+        *rows(kinds, "{},", 40),
+        "};",
+        f"const SrCodeImage {symbol_prefix}_code = {{",
+        f"    0x{base:08x}u, {len(words)}u, s_{symbol_prefix}_code_words,",
+        f"    s_{symbol_prefix}_code_kinds, &{symbol_prefix}_delta,",
+        "};",
+        "",
+    ]
+
+
+def emit_dispatch_table(addresses, imports=None, symbol_prefix="", code_image=None):
     entries = [
         f"    {{0x{address:08x}u, "
         f"{function_symbol(address, symbol_prefix)}}},"
@@ -59,6 +120,7 @@ def emit_dispatch_table(addresses, imports=None, symbol_prefix=""):
         entries_name = f"s_{symbol_prefix}_dispatch_entries"
         table_name = f"{symbol_prefix}_dispatch_table"
         return [
+            *(code_image or []),
             f"static const SrDispatchEntry {entries_name}[] = {{",
             *entries,
             "};",
@@ -68,6 +130,7 @@ def emit_dispatch_table(addresses, imports=None, symbol_prefix=""):
             f"    {entries_name},",
             f"    (uint32_t)(sizeof({entries_name}) / "
             f"sizeof({entries_name}[0])),",
+            *([f"    &{symbol_prefix}_code,"] if code_image else []),
             "};",
             "",
             f"int {symbol_prefix}_register(void) {{",
@@ -135,8 +198,14 @@ def rt(w): return (w >> 16) & 0x1F
 def rd(w): return (w >> 11) & 0x1F
 def sa(w): return (w >> 6) & 0x1F
 def funct(w): return w & 0x3F
-def simm(w): return f"0x{((w & 0xFFFF) - 0x10000 if w & 0x8000 else w & 0xFFFF) & 0xFFFFFFFF:08x}u"
-def zimm(w): return f"0x{w & 0xFFFF:x}u"
+def simm(w):
+    if _live_operand:
+        return f"SR_CODE_SIMM({_live_operand})"
+    return f"0x{((w & 0xFFFF) - 0x10000 if w & 0x8000 else w & 0xFFFF) & 0xFFFFFFFF:08x}u"
+def zimm(w):
+    if _live_operand:
+        return f"SR_CODE_ZIMM({_live_operand})"
+    return f"0x{w & 0xFFFF:x}u"
 def s16(w): return (w & 0xFFFF) - 0x10000 if w & 0x8000 else w & 0xFFFF
 
 
@@ -1150,9 +1219,22 @@ def finalize_gpr_cache(lines):
 
 
 def normal_line(addr, w):
-    eff, saddr, ssize = effect(addr, w)
+    global _live_operand
+    site = CODE_SITES.get(addr) if CODE_SITES is not None else None
+    if site is None:
+        eff, saddr, ssize = effect(addr, w)
+    else:
+        if site not in (R_MIPS_HI16, R_MIPS_LO16):
+            raise Unsupported(f"relocation type {site} on opcode 0x{w >> 26:02x} at 0x{addr:08x}")
+        _live_operand = code_address(addr)
+        try:
+            eff, saddr, ssize = effect(addr, w)
+        finally:
+            _live_operand = None
+        if "SR_CODE_" not in eff:
+            raise Unsupported(f"relocated operand of opcode 0x{w >> 26:02x} at 0x{addr:08x}")
     return (
-        f"    SR_TRACE_BEGIN(s, 0x{addr:08x}u, 0x{w:08x}u); "
+        f"    SR_TRACE_BEGIN(s, {code_address(addr)}, {code_word(addr, w)}); "
         f"{eff} SR_TRACE_END(s, {saddr if saddr else '0u'}, {ssize});"
     )
 
@@ -1186,7 +1268,24 @@ def emit_function(
         f"void {function_symbol(start, symbol_prefix)}(CpuState *s) {{"
     )
     out.append("    SR_YIELD(s);")   # preemption point (no-op unless the scheduler is active)
+    if CODE_SITES is not None:
+        out.append(f"    const uint32_t _d = {symbol_prefix}_delta; (void)_d;")
     out.append("    SR_GPR_LOCAL_DECLS(s);")
+    if CODE_SITES is not None:
+        # Compared once per load and after each cache flush, which is when the PSP itself would
+        # start to see changed code.
+        function = function_symbol(start, symbol_prefix)
+        runs = code_ranges(a for a in insns if read32(elf, a) is not None)
+        table = ", ".join(f"{{0x{lo:08x}u, 0x{hi:08x}u}}" for lo, hi in runs)
+        out.append(f"    static const SrCodeRange _code[] = {{{table}}};")
+        out.append("    static uint32_t _checked;")
+        out.append(
+            f"    if (_checked != sr_code_epoch) {{ "
+            f"if (!sr_code_matches(&{symbol_prefix}_code, _code, {len(runs)}u)) {{ "
+            f"SR_GPR_FLUSH(s); sr_disable_native_function({function}); "
+            f"SR_INTERPRET_TAIL(s, {code_address(start)}, "
+            f'"{symbol_prefix}"); }} _checked = sr_code_epoch; }}'
+        )
     if verify_runtime_code:
         out.append("    int _code_matches = 1;")
         for address in sorted(insns):
@@ -1275,31 +1374,34 @@ def emit_function(
                     "SR_GPR_RELOAD(s); }"
                 )
             else:
+                internal = CODE_SITES is None or addr in CODE_SITES
                 out.append(
-                    f"    SR_TRACE_BEGIN(s, 0x{addr:08x}u, "
-                    f"0x{w:08x}u); "
+                    f"    SR_TRACE_BEGIN(s, {code_address(addr)}, "
+                    f"{code_word(addr, w)}); "
                     f"SR_GPR(s, 31) = "
-                    f"0x{(addr + 8) & 0xFFFFFFFF:08x}u; "
+                    f"{code_address(addr + 8)}; "
                     "SR_TRACE_END(s, 0u, 0);"
                 )
                 out.append(normal_line(ds, dsw))
                 out.append("    SR_GPR_FLUSH(s);")
-                if target in known:
+                if not internal:   # absolute: another module's code, never one of ours
+                    out.append(f"    dispatch(s, 0x{target:08x}u);")
+                elif target in known:
                     out.append(
                         f"    {function_symbol(target, symbol_prefix)}(s);"
                     )
                 else:
-                    out.append(f"    dispatch(s, 0x{target:08x}u);")
+                    out.append(f"    dispatch(s, {code_address(target)});")
                 out.append("    SR_GPR_RELOAD(s);")
             continue
         if op == 0 and fn == 0x09:  # jalr rd, rs
             # The target is read before the link and the delay slot, either of which may
             # overwrite rs.
             d, a = rd(w), rs(w)
-            link = f"SR_GPR(s, {d}) = 0x{(addr + 8) & 0xFFFFFFFF:08x}u; " if d != 0 else ""
+            link = f"SR_GPR(s, {d}) = {code_address(addr + 8)}; " if d != 0 else ""
             out.append(f"    {{ uint32_t _t = {R(a)};")
             out.append(
-                f"    SR_TRACE_BEGIN(s, 0x{addr:08x}u, 0x{w:08x}u); "
+                f"    SR_TRACE_BEGIN(s, {code_address(addr)}, 0x{w:08x}u); "
                 f"{link}SR_TRACE_END(s, 0u, 0);"
             )
             out.append(normal_line(ds, dsw))
@@ -1307,7 +1409,7 @@ def emit_function(
             if addr in direct_jalr:
                 target = direct_jalr[addr]
                 out.append(
-                    f"    if (_t == 0x{target:08x}u) "
+                    f"    if (_t == {code_address(target)}) "
                     f"{function_symbol(target, symbol_prefix)}(s); "
                     "else dispatch(s, _t);"
                 )
@@ -1330,7 +1432,7 @@ def emit_function(
         if op == 0 and fn == 0x08:  # jr rs
             a = rs(w)
             out.append(
-                f"    SR_TRACE_BEGIN(s, 0x{addr:08x}u, 0x{w:08x}u); "
+                f"    SR_TRACE_BEGIN(s, {code_address(addr)}, 0x{w:08x}u); "
                 "SR_TRACE_END(s, 0u, 0);"
             )
             if ds_is_syscall:
@@ -1346,8 +1448,12 @@ def emit_function(
             continue
         if op == 2:  # j
             target = jump_target(addr, w)
+            if CODE_SITES is not None and (
+                addr not in CODE_SITES or (target not in known and target not in insns)
+            ):
+                raise Unsupported(f"jump out of the module at 0x{addr:08x}")
             out.append(
-                f"    SR_TRACE_BEGIN(s, 0x{addr:08x}u, 0x{w:08x}u); "
+                f"    SR_TRACE_BEGIN(s, {code_address(addr)}, {code_word(addr, w)}); "
                 "SR_TRACE_END(s, 0u, 0);"
             )
             out.append(normal_line(ds, dsw))
@@ -1369,10 +1475,10 @@ def emit_function(
             "SR_GPR_YIELD(s, SR_GPR_FLUSH(s), SR_GPR_RELOAD(s)); "
             if target <= addr else ""
         )
-        link = f"SR_GPR(s, 31) = 0x{(addr + 8) & 0xFFFFFFFF:08x}u; " if is_link(w) else ""
+        link = f"SR_GPR(s, 31) = {code_address(addr + 8)}; " if is_link(w) else ""
         out.append(f"    {{ uint32_t _c = {cond_expr(w)};")
         out.append(
-            f"      SR_TRACE_BEGIN(s, 0x{addr:08x}u, 0x{w:08x}u); "
+            f"      SR_TRACE_BEGIN(s, {code_address(addr)}, 0x{w:08x}u); "
             f"{link}SR_TRACE_END(s, 0u, 0);"
         )
         if is_likely(w):
@@ -1446,6 +1552,10 @@ def function_cache_context(
         "symbol_prefix": symbol_prefix,
         "runtime_jal": runtime_jal,
         "verify_runtime_code": verify_runtime_code,
+        "code_sites": None if CODE_SITES is None else [
+            [address, CODE_SITES[address]]
+            for address in sorted(insns) if address in CODE_SITES
+        ],
         "instructions": instructions,
         "labels": sorted(labels),
         "direct_jalr": [
@@ -1556,7 +1666,26 @@ SR_TO_W = """static inline uint32_t sr_to_w(float x, uint32_t fn) {
 }"""
 
 
+def link_words(elf, path):
+    """Replaces words of a relocated PRX by the ones the title's own linker writes after loading:
+    one "0xADDRESS 0xWORD" per line. They must not depend on the load address."""
+    if elf.reloc is None:
+        raise ValueError("--linked-words needs a PRX and --base")
+    with open(path, "r", encoding="ascii") as stream:
+        for number, line in enumerate(stream, 1):
+            fields = line.split()
+            if not fields or fields[0].startswith("#"):
+                continue
+            address, word = (int(field, 16) for field in fields)
+            if address & 3 or read32(elf, address) is None:
+                raise ValueError(f"{path}:{number}: no code at 0x{address:08x}")
+            if address in elf.reloc.sites:
+                raise ValueError(f"{path}:{number}: 0x{address:08x} is relocated by the loader")
+            elf.reloc.w32(address, word)
+
+
 def main(argv):
+    global CODE_SITES
     args = [a for a in argv[1:] if not a.startswith("--")]
     opts = [a for a in argv[1:] if a.startswith("--")]
     if len(args) < 2:
@@ -1564,7 +1693,8 @@ def main(argv):
             "usage: codegen.py <elf> <out.c> [--base=HEX] [--jumptables=TOML] "
             "[--overrides=TOML] [--function-entry=HEX] "
             "[--symbol-prefix=IDENTIFIER] [--runtime-jal] "
-            "[--verify-runtime-code] [--hot-functions=TXT] "
+            "[--verify-runtime-code] [--relocatable] [--linked-words=TXT] "
+            "[--hot-functions=TXT] "
             "[--cache-dir=PATH] [--cache-abi=PATH]\n"
         )
         return 2
@@ -1575,6 +1705,8 @@ def main(argv):
     symbol_prefix = ""
     runtime_jal = False
     verify_runtime_code = False
+    relocatable = False
+    linked_words_path = None
     function_entries = set()
     for o in opts:
         if o.startswith("--base="):
@@ -1601,6 +1733,10 @@ def main(argv):
             runtime_jal = True
         elif o == "--verify-runtime-code":
             verify_runtime_code = True
+        elif o == "--relocatable":
+            relocatable = True
+        elif o.startswith("--linked-words="):
+            linked_words_path = o.split("=", 1)[1]
         elif o.startswith("--hot-functions="):
             hot_path = o.split("=", 1)[1]
         elif o.startswith("--cache-dir="):
@@ -1618,6 +1754,19 @@ def main(argv):
         generator_fingerprint = codegen_dependency_fingerprint(cache_abi_paths)
     elf = Elf(args[0], base=base)
     ranges = exec_ranges(elf)
+    if linked_words_path:
+        link_words(elf, linked_words_path)
+    if relocatable:
+        if elf.reloc is None or not symbol_prefix:
+            raise ValueError("--relocatable needs a PRX, --base and --symbol-prefix")
+        if runtime_jal or verify_runtime_code or JUMPTABLES or JAL_NEXT:
+            raise ValueError(
+                "--relocatable replaces --runtime-jal and --verify-runtime-code and does not "
+                "support jump table hints")
+        CODE_SITES = {
+            address: kind for address, kind in elf.reloc.sites.items()
+            if in_ranges(address, ranges)
+        }
     known, _ = analyze(elf)
     known = set(a for a in known if in_ranges(a, ranges))
     invalid_function_entries = {
@@ -1671,6 +1820,8 @@ def main(argv):
     stubs = stub_ranges(elf)   # ".sceStub.text" or one ".sceStub.text.<lib>" per library
     def is_stub(a):
         return in_ranges(a, stubs)
+    def stub_address(a):
+        return code_address(a, f"{symbol_prefix}_delta")
 
     # Resolve each import stub to its NID from the PRX import table (only meaningful for a
     # relocated PRX). The stub then dispatches to the HLE handler for that NID.
@@ -1688,6 +1839,11 @@ def main(argv):
         f"void {function_symbol(a, symbol_prefix)}(CpuState *s);"
         for a in sorted(known)
     ]
+    if relocatable:
+        protos = [
+            f"extern uint32_t {symbol_prefix}_delta;",
+            f"extern const SrCodeImage {symbol_prefix}_code;",
+        ] + protos
     protos.extend(instruction_hook_prototypes(INSTRUCTION_HOOKS))
     funcs = []     # one list of lines per guest function, in address order
     emitted = []
@@ -1725,10 +1881,10 @@ def main(argv):
                     f"nid 0x{nid:08x} */"
                 )
                 out.append(
-                    f"    SR_DIRECT_TRACE_BEGIN(s, 0x{a:08x}u, 0x{w0:08x}u); "
+                    f"    SR_DIRECT_TRACE_BEGIN(s, {stub_address(a)}, 0x{w0:08x}u); "
                     "SR_DIRECT_TRACE_END(s, 0u, 0);"
                 )
-                out.append(f"    SR_DIRECT_TRACE_BEGIN(s, 0x{a + 4:08x}u, 0x{w1:08x}u);")
+                out.append(f"    SR_DIRECT_TRACE_BEGIN(s, {stub_address(a + 4)}, 0x{w1:08x}u);")
                 out.append(
                     f'    sr_syscall_lib(s, "{escaped_lib}", '
                     f"0x{nid:08x}u);"
@@ -1742,7 +1898,7 @@ def main(argv):
                     "(CpuState *s) {  /* import stub -> HLE boundary */"
                 )
                 out.append(
-                    f"    SR_DIRECT_TRACE_BEGIN(s, 0x{a:08x}u, 0x{w0:08x}u); "
+                    f"    SR_DIRECT_TRACE_BEGIN(s, {stub_address(a)}, 0x{w0:08x}u); "
                     "SR_DIRECT_TRACE_END(s, 0u, 0);"
                 )
                 out.append(f"    sr_hle_call(s, 0u);")
@@ -1808,7 +1964,10 @@ def main(argv):
         raise ValueError(
             f"instruction hooks are not translated instruction starts: {addresses}"
         )
-    register = emit_dispatch_table(emitted, impmap, symbol_prefix)
+    register = emit_dispatch_table(
+        emitted, impmap, symbol_prefix,
+        emit_code_image(elf, base, ranges, symbol_prefix) if relocatable else None,
+    )
     banner = "/* Generated by tools/codegen.py. Do not edit by hand. */"
     split = next((o for o in opts if o == "--split" or o.startswith("--split=")), None)
     if split is None:

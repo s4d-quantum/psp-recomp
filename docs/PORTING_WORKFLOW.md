@@ -125,6 +125,19 @@ For repeat generation, point `PSP_RECOMP_CODEGEN_CACHE` at a private local
 directory. The cache accepts only exact generation contexts; it never reuses C
 from a normalized catalog match.
 
+A module that the title loads at run time (a PRX) can be generated with
+`--relocatable --base=<base> --symbol-prefix=<name>`. Its table then works at
+every load address. `--base` is only the address the generated symbols are named
+after. Each function compares itself with guest memory once after a module is
+loaded or unloaded and after a data-cache writeback, and runs in the reference
+interpreter while it differs.
+
+If the title patches the module after loading it, pass the words it changes with
+`--linked-words=<file>` (one `address word` pair in hexadecimal per line,
+addresses at `--base`). The generated code then contains the patched
+instructions and not the ones in the file. Working out those words is up to the
+title project.
+
 Explicit computed entries belong in title configuration and must have evidence.
 The generic analyzer and code generator must not contain game addresses.
 

@@ -303,6 +303,81 @@ class DispatchGenerationTests(unittest.TestCase):
             output,
         )
 
+    def test_relocatable_code_follows_its_load_address(self):
+        words = {
+            0x1000: i_type(0x0F, 0, 4, 0x0001),               # lui a0, %hi(own data)
+            0x1004: i_type(0x23, 4, 5, 0x9000),               # lw a1, %lo(own data)(a0)
+            0x1008: (0x03 << 26) | (0x2000 >> 2),             # jal own function
+            0x100C: i_type(0x09, 29, 29, 0xFFF0),
+            0x1010: (0x03 << 26) | (0x08804000 >> 2),         # jal into another module
+            0x1014: i_type(0x0F, 0, 6, 0x0893),               # linked: a constant
+            0x1018: (0x02 << 26) | (0x2000 >> 2),             # j own function
+            0x101C: 0,
+            0x2000: r_type(31, 0, 0, 0x08),
+            0x2004: 0,
+        }
+        ranges = [(0x1000, 0x1020), (0x2000, 0x2008)]
+        codegen.CODE_SITES = {0x1000: 5, 0x1004: 6, 0x1008: 4, 0x1018: 4}
+        try:
+            output = "\n".join(
+                codegen.emit_function(
+                    FakeElf(words), 0x1000, ranges, {0x1000, 0x2000},
+                    symbol_prefix="mga_test",
+                )
+            )
+            words[0x1004] = i_type(0x36, 4, 5, 0x9000)        # lv.q: operand not supported
+            with self.assertRaises(codegen.Unsupported):
+                codegen.emit_function(
+                    FakeElf(words), 0x1000, ranges, {0x1000, 0x2000},
+                    symbol_prefix="mga_test",
+                )
+            image = "\n".join(
+                codegen.emit_code_image(FakeElf(words), 0x1000, ranges, "mga_test"))
+        finally:
+            codegen.CODE_SITES = None
+
+        self.assertIn("const uint32_t _d = mga_test_delta;", output)
+        self.assertIn("{{0x00001000u, 0x00001020u}}", output)
+        self.assertIn("if (_checked != sr_code_epoch)", output)
+        self.assertIn(
+            'SR_INTERPRET_TAIL(s, (0x00001000u + _d), "mga_test")', output)
+        self.assertIn(
+            "SR_GPR(s, 4) = (SR_CODE_ZIMM((0x00001000u + _d)) << 16);", output)
+        self.assertIn(
+            "MEM_R32(SR_GPR(s, 4) + SR_CODE_SIMM((0x00001004u + _d)))", output)
+        self.assertIn("SR_GPR(s, 31) = (0x00001010u + _d);", output)
+        self.assertEqual(output.count("mga_test_f_00002000(s);"), 2)
+        self.assertIn("dispatch(s, 0x08804000u);", output)
+        self.assertIn("SR_GPR(s, 6) = (0x893u << 16);", output)
+        self.assertIn("uint32_t mga_test_delta;", image)
+        self.assertIn("0x00001000u, 1026u,", image)
+
+    def test_links_words_the_loader_leaves_alone(self):
+        class Image:
+            def __init__(self):
+                self.sites = {0x1004: 5}
+                self.words = {0x1000: 0x0C000000, 0x1004: 0x3C040000}
+
+            def w32(self, address, word):
+                self.words[address] = word
+
+        elf = FakeElf({0x1000: 0x0C000000, 0x1004: 0x3C040000})
+        elf.reloc = Image()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = os.path.join(temporary, "words.txt")
+            for text, message in (
+                ("0x00001004 0x3c040001\n", "relocated by the loader"),
+                ("0x00002000 0x00000000\n", "no code"),
+            ):
+                with open(path, "w", encoding="ascii") as stream:
+                    stream.write(text)
+                with self.assertRaisesRegex(ValueError, message):
+                    codegen.link_words(elf, path)
+            with open(path, "w", encoding="ascii") as stream:
+                stream.write("# comment\n0x00001000 0x0e201000\n")
+            codegen.link_words(elf, path)
+        self.assertEqual(elf.reloc.words[0x1000], 0x0E201000)
+
     def test_instruction_hook_synchronizes_cached_gprs(self):
         words = {
             0x1000: i_type(0x09, 4, 4, 1),

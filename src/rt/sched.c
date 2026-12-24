@@ -38,7 +38,9 @@
 int     sr_sched_on = 0;
 int32_t sr_timeslice = 0;
 
-#define TIMESLICE 20000          /* yields per thread run before preemption */
+#define TIMESLICE_DEFAULT 20000  /* yields per thread run before preemption */
+static int32_t s_timeslice = TIMESLICE_DEFAULT;
+#define TIMESLICE s_timeslice
 #define MAXTHREADS 128
 
 enum { TH_DORMANT = 0, TH_READY, TH_RUNNING, TH_WAIT_DELAY, TH_WAIT_OBJ };
@@ -99,6 +101,10 @@ static uint32_t resolve_thread_uid(uint32_t uid) {
 }
 
 void sched_init(CpuState *cpu) {
+    /* SR_TIMESLICE: a very long slice keeps a run the same whether code runs natively or
+     * interpreted, which count yields differently. For comparing the two. */
+    const char *slice = getenv("SR_TIMESLICE");
+    if (slice && atoi(slice) > 0) s_timeslice = atoi(slice);
     s_cpu = cpu;
     s_gp = cpu->r[28];           /* the driver seeded gp from the module's # init */
     s_sched_fiber = ConvertThreadToFiber(NULL);

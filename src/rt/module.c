@@ -155,10 +155,11 @@ static const SrModulePolicyEntry *module_policy(
 
 /* An overlay can load at different bases depending on what else is resident
  * (MGA mission overlays load higher while the intermission overlay stays
- * loaded), so one path/SHA-1 may have a native table per base. */
+ * loaded). A relocatable table serves them all; others may have one per base. */
 static const SrModulePolicyEntry *module_policy_for_base(
     const SrModulePolicyEntry *policy, uint32_t base) {
     if (!policy || !policy->native_dispatch ||
+        policy->native_dispatch->code ||
         policy->native_base == base)
         return policy;
     for (uint32_t i = 0; i < s_policy_count; i++) {
@@ -606,26 +607,6 @@ uint32_t sr_module_load_image(
     uint32_t base =
         sr_ba_alloc(sr_kmem_user(), &allocation_size, 0, tag);
     if (base == SR_BA_FAIL) return SCE_KERNEL_ERROR_NO_MEMORY;
-    if (sr_warp_active() && policy && policy->native_dispatch &&
-        policy->native_base) {
-        const SrModulePolicyEntry *matched =
-            module_policy_for_base(policy, base);
-        if (!matched || matched->native_base != base) {
-            uint32_t wanted = (allocation_size + 0xffu) & ~0xffu;
-            sr_ba_free(sr_kmem_user(), base);
-            uint32_t pinned = sr_ba_alloc_at(
-                sr_kmem_user(), policy->native_base, wanted, tag);
-            if (pinned != SR_BA_FAIL) {
-                base = pinned;
-                allocation_size = wanted;
-            } else {
-                base = sr_ba_alloc(
-                    sr_kmem_user(), &allocation_size, 0, tag);
-                if (base == SR_BA_FAIL)
-                    return SCE_KERNEL_ERROR_NO_MEMORY;
-            }
-        }
-    }
     if (getenv("SR_MODULE_LOG"))
         fprintf(
             stderr,
@@ -721,8 +702,19 @@ uint32_t sr_module_load_image(
     policy = module_policy_for_base(policy, base);
     int native_disabled =
         policy && native_dispatch_disabled(policy->native_dispatch);
+    int relocatable =
+        policy && policy->native_dispatch && policy->native_dispatch->code;
+    if (relocatable && !native_disabled &&
+        sr_dispatch_table_active(policy->native_dispatch)) {
+        fprintf(
+            stderr,
+            "module loader: %s at 0x%08x is a second copy of %s; "
+            "running interpreted\n",
+            module->name, base, policy->native_dispatch->name);
+        native_disabled = 1;
+    }
     if (policy && policy->native_dispatch && !native_disabled &&
-        policy->native_base != base) {
+        !relocatable && policy->native_base != base) {
         /* Native code is only valid at the base it was generated for, but
          * the module itself is fine: run it through the interpreter. */
         fprintf(
@@ -734,6 +726,8 @@ uint32_t sr_module_load_image(
     }
     if (policy && policy->native_dispatch && !native_disabled) {
         uint32_t end = base + allocation_size;
+        uint32_t delta =
+            relocatable ? base - policy->native_dispatch->code->base : 0;
         if (!policy->native_dispatch->count) {
             fprintf(
                 stderr,
@@ -747,7 +741,7 @@ uint32_t sr_module_load_image(
         for (uint32_t i = 0;
              i < policy->native_dispatch->count; i++) {
             uint32_t address =
-                policy->native_dispatch->entries[i].address;
+                policy->native_dispatch->entries[i].address + delta;
             if (address < base || address >= end) {
                 fprintf(
                     stderr,
@@ -780,7 +774,10 @@ uint32_t sr_module_load_image(
         return SCE_KERNEL_ERROR_UNSUPPORTED_PRX_TYPE;
     }
     if (policy && policy->native_dispatch && !native_disabled) {
-        if (!sr_activate_dispatch_table(policy->native_dispatch)) {
+        if (!(relocatable
+                  ? sr_activate_dispatch_table_at(
+                        policy->native_dispatch, base)
+                  : sr_activate_dispatch_table(policy->native_dispatch))) {
             fprintf(
                 stderr,
                 "module loader: cannot activate native table %s for %s\n",

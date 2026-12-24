@@ -694,6 +694,10 @@ complete-frame timing pass.
 - `SR_DISABLE_NATIVE_MODULES=*` or a comma-separated generated-table name
   list: Keep matching policy-selected modules interpreted for differential
   diagnostics. Normal validation must leave this unset.
+- `SR_TIMESLICE=<n>`: Scheduler yields per thread turn, 20,000 by default. Interpreted code yields
+  once per instruction and generated code once per function entry and loop edge, so a run can differ
+  in timing when code moves from one to the other. A huge value removes that influence for
+  differential checks.
 - `SR_TRACE_RAM=<path>`: With bounded instruction tracing, write the
   `0x08800000..0x09ffffff` RAM snapshot when the trace reaches its step limit.
   The snapshot is game-derived and must not be committed.

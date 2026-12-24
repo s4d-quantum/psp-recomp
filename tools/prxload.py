@@ -22,6 +22,7 @@ class Prx:
         self.phentsize, self.phnum = struct.unpack("<HH", d[42:46])
         self.shentsize, self.shnum, self.shstrndx = struct.unpack("<HHH", d[46:52])
         self.base = base
+        self.sites = {}     # relocated address -> relocation type, filled by relocate()
 
         self.segments = []
         for i in range(self.phnum):
@@ -105,6 +106,8 @@ class Prx:
             elif rtype == R_MIPS_16:
                 op = (op & 0xFFFF0000) | ((((op & 0xFFFF)) + relocate_to) & 0xFFFF)
             # R_MIPS_GPREL16 / R_MIPS_NONE: nothing.
+            if rtype in (R_MIPS_16, R_MIPS_32, R_MIPS_26, R_MIPS_HI16, R_MIPS_LO16):
+                self.sites[addr] = rtype
             self.w32(addr, op)
 
 
