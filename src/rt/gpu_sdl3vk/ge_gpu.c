@@ -138,6 +138,7 @@ typedef struct {
     uint8_t over_ui;                       /* not UI, drawn in the UI composite */
     uint32_t draw_serial;
     uint32_t first, count;
+    float min_x, min_y, max_x, max_y;      /* of its vertices, in viewport units; NAN = unknown */
 } Batch;
 
 typedef struct {
@@ -354,7 +355,7 @@ static unsigned long s_cnt_readback = 0, s_cnt_upload = 0, s_cnt_dirty = 0;
 static unsigned long s_cnt_snap = 0, s_cnt_texup = 0, s_cnt_xferblit = 0;
 static unsigned long s_cnt_snap_reuse = 0;
 static unsigned long s_cnt_aliases = 0;
-static uint64_t s_snap_pixels = 0;
+static uint64_t s_snap_pixels = 0, s_dst_snap_pixels = 0;
 static unsigned long s_cnt_direct = 0, s_cnt_manual = 0, s_cnt_dst_snap = 0;
 static uint64_t s_pipeline_key_hits;
 static uint64_t s_pipelines_created;
@@ -1154,8 +1155,8 @@ static void render_pass_end(Target *t) {
         t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
-static void snapshot_destination(Target *t) {
-    VkImageCopy copy = {0};
+static void snapshot_destination(Target *t, const GeVkRegion *regions, uint32_t count) {
+    VkImageCopy copy[GE_VK_GROUP_DRAWS] = {0};
     VkImage src_c = s_ui_pass_recording ? s_ui->img : t->img;
     VkImageLayout *src_cl = s_ui_pass_recording ? &s_ui->layout : &t->layout;
     VkImage src_d = s_ui_pass_recording ? s_ui->dep_img : t->dep->img;
@@ -1172,25 +1173,65 @@ static void snapshot_destination(Target *t) {
               dst_cl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     to_layout(s_cmd, dst_d, VK_IMAGE_ASPECT_DEPTH_BIT,
               dst_dl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy.srcSubresource.layerCount = 1;
-    copy.dstSubresource = copy.srcSubresource;
-    copy.extent.width = s_ui_pass_recording ? s_ui->w : render_width();
-    copy.extent.height = s_ui_pass_recording ? s_ui->h : render_height();
-    copy.extent.depth = 1;
+    for (uint32_t i = 0; i < count; i++) {
+        copy[i].srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        copy[i].srcSubresource.layerCount = 1;
+        copy[i].dstSubresource = copy[i].srcSubresource;
+        copy[i].srcOffset.x = copy[i].dstOffset.x = regions[i].x0;
+        copy[i].srcOffset.y = copy[i].dstOffset.y = regions[i].y0;
+        copy[i].extent.width = (uint32_t)(regions[i].x1 - regions[i].x0);
+        copy[i].extent.height = (uint32_t)(regions[i].y1 - regions[i].y0);
+        copy[i].extent.depth = 1;
+        s_dst_snap_pixels += (uint64_t)copy[i].extent.width * copy[i].extent.height;
+    }
     vkCmdCopyImage(
         s_cmd, src_c, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        dst_c, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        dst_c, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copy);
+    for (uint32_t i = 0; i < count; i++) {
+        copy[i].srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        copy[i].dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
     vkCmdCopyImage(
         s_cmd, src_d, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        dst_d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        dst_d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copy);
     to_layout(s_cmd, dst_c, VK_IMAGE_ASPECT_COLOR_BIT,
               dst_cl, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     to_layout(s_cmd, dst_d, VK_IMAGE_ASPECT_DEPTH_BIT,
               dst_dl, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     s_cnt_dst_snap++;
+}
+
+/* The pixels a draw can touch, in the image the current pass draws into. */
+static GeVkRegion batch_damage(const Batch *batch) {
+    GeVkRegion scissor = {
+        batch->sx, batch->sy, batch->sx + batch->sw, batch->sy + batch->sh};
+    float scale_x = (float)s_render_scale, scale_y = scale_x;
+    if (s_ui_pass_recording) {
+        scale_x = (float)s_ui->w / (float)(batch->over_ui ? DRAW_W : FB_W);
+        scale_y = (float)s_ui->h / (float)FB_H;
+    }
+    return ge_vk_draw_damage(
+        batch->min_x, batch->min_y, batch->max_x, batch->max_y, scale_x, scale_y, scissor);
+}
+
+/* Finds the batches from first on that can share one copy of the destination, which holds what was
+ * drawn before first. Returns the batch after the last of them. */
+static uint32_t collect_destination_group(uint32_t first, GeVkDestinationGroup *group) {
+    GeVkRegion whole = {
+        0, 0, (int32_t)(s_ui_pass_recording ? s_ui->w : render_width()),
+        (int32_t)(s_ui_pass_recording ? s_ui->h : render_height())};
+    uint32_t i = first;
+    group->draws = group->copy_count = 0;
+    if (s_full_feedback) {
+        ge_vk_destination_group_add(group, whole, 1);
+        return first + 1u;
+    }
+    while (i < s_nbatch &&
+           ge_vk_destination_group_add(
+               group, ge_vk_region_intersect(batch_damage(&s_batch[i]), whole),
+               s_batch[i].key.manual))
+        i++;
+    return i;
 }
 
 static void snapshot_feedback(Target *t, GeVkRegion region) {
@@ -1230,53 +1271,6 @@ static GeVkRegion feedback_sample_region(const Batch *batch, GeVkRegion whole) {
         (int32_t)((x + w) * s_render_scale), (int32_t)((y + h) * s_render_scale),
     };
     return region;
-}
-
-static GeVkRegion batch_damage(const Batch *batch, GeVkRegion scissor) {
-    if (batch->key.tnl == 4u) {
-        if (batch->first % 3u || batch->count % 6u)
-            return scissor;
-        uint32_t first = batch->first / 3u;
-        uint32_t count = batch->count / 3u;
-        if (!count || first > s_tnl_nverts ||
-            count > s_tnl_nverts - first) {
-            return scissor;
-        }
-        const GeTnlVertex *controls = s_tnl_vmap + first;
-        if (!isfinite(controls[0].position[0]) ||
-            !isfinite(controls[0].position[1])) {
-            return scissor;
-        }
-        float min_x = floorf(controls[0].position[0]);
-        float max_x = min_x;
-        float min_y = floorf(controls[0].position[1]);
-        float max_y = min_y;
-        for (uint32_t i = 1; i < count; i++) {
-            float x = floorf(controls[i].position[0]);
-            float y = floorf(controls[i].position[1]);
-            if (!isfinite(x) || !isfinite(y)) return scissor;
-            if (x < min_x) min_x = x;
-            if (x > max_x) max_x = x;
-            if (y < min_y) min_y = y;
-            if (y > max_y) max_y = y;
-        }
-        return ge_vk_draw_damage(
-            min_x, min_y, max_x, max_y,
-            s_render_scale, scissor);
-    }
-    if (batch->key.tnl || batch->preprocess) return scissor;
-    const GpuVert *vertices = s_vmap + batch->first;
-    float min_x = vertices[0].x, max_x = min_x;
-    float min_y = vertices[0].y, max_y = min_y;
-    for (uint32_t i = 0; i < batch->count; i++) {
-        float x = vertices[i].x, y = vertices[i].y;
-        if (!isfinite(x) || !isfinite(y)) return scissor;
-        if (x < min_x) min_x = x;
-        if (x > max_x) max_x = x;
-        if (y < min_y) min_y = y;
-        if (y > max_y) max_y = y;
-    }
-    return ge_vk_draw_damage(min_x, min_y, max_x, max_y, s_render_scale, scissor);
 }
 
 static int validate_tnl_outputs(void) {
@@ -1522,6 +1516,7 @@ static int submit_pending_impl(void) {
     int viewport = -1;
     GeVkFeedbackRegion feedback = {0};
     GeVkRegion whole = {0, 0, (int32_t)render_width(), (int32_t)texture_height()};
+    uint32_t destination_ready = 0; /* batches before this one have their copy */
     for (uint32_t i = 0; i < s_nbatch; i++) {
         Batch *b = &s_batch[i];
         GeVkRegion feedback_copy;
@@ -1540,13 +1535,18 @@ static int submit_pending_impl(void) {
             s_cnt_manual++;
         else
             s_cnt_direct++;
-        if (copy_feedback || b->key.manual) {
+        int copy_destination = b->key.manual && i >= destination_ready;
+        GeVkDestinationGroup group;
+        if (copy_destination)
+            destination_ready = collect_destination_group(i, &group);
+        if (copy_feedback || copy_destination) {
             if (pass_open) {
                 render_pass_end(t);
                 pass_open = 0;
             }
             if (copy_feedback) snapshot_feedback(t, feedback_copy);
-            if (b->key.manual) snapshot_destination(t);
+            if (copy_destination && group.copy_count)
+                snapshot_destination(t, group.copies, group.copy_count);
             cur = VK_NULL_HANDLE;
         }
         if (!pass_open) {
@@ -1596,11 +1596,9 @@ static int submit_pending_impl(void) {
             vkCmdDrawIndexed(s_cmd, b->count, 1, b->first, 0, 0);
         else
             vkCmdDraw(s_cmd, b->count, 1, b->first, 0);
-        if (feedback.valid && b->key.cmask) {
-            GeVkRegion scissor = {b->sx, b->sy, b->sx + b->sw, b->sy + b->sh};
-            if (!ge_vk_region_contains(feedback.dirty, scissor))
-                ge_vk_feedback_record(&feedback, batch_damage(b, scissor));
-        }
+        /* The UI pass draws into an image of its own, which nothing samples while it is open. */
+        if (feedback.valid && b->key.cmask && !s_ui_pass_recording)
+            ge_vk_feedback_record(&feedback, batch_damage(b));
     }
     if (pass_open) render_pass_end(t);
     int validate_tnl = tnl_validation_pending();
@@ -1677,12 +1675,13 @@ static void stats_tick(void) {
     if (now - last_ms < 5000) return;
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu tris=%lu spr=%lu lines=%lu "
-            "batches[direct=%lu manual=%lu] rtt=%lu snap[feedback=%lu reused=%lu pixels=%llu destination=%lu] "
+            "batches[direct=%lu manual=%lu] rtt=%lu snap[feedback=%lu reused=%lu pixels=%llu destination=%lu destination_pixels=%llu] "
             "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu aliases=%lu "
             "texup=%lu dirty=%lu xferblit=%lu pipes=%d texs=%d\n",
             s_cnt_submit, s_cnt_tri, s_cnt_spr, s_cnt_line,
             s_cnt_direct, s_cnt_manual, s_cnt_rtt, s_cnt_snap, s_cnt_snap_reuse,
             (unsigned long long)s_snap_pixels, s_cnt_dst_snap,
+            (unsigned long long)s_dst_snap_pixels,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload,
             s_cnt_readback, s_cnt_aliases, s_cnt_texup, s_cnt_dirty,
             s_cnt_xferblit, s_pipe_n, s_tex_n);
@@ -3070,12 +3069,44 @@ static VkDescriptorSet tex_get(void) {
 
 /* ---- capture --------------------------------------------------------------------------- */
 
+static float s_min_x, s_min_y, s_max_x, s_max_y; /* of the vertices since the last append */
+static int s_bounds_state;                       /* 0 = none yet, 1 = valid, -1 = unknown */
+
+static void bounds_add(float x, float y) {
+    if (s_bounds_state < 0) return;
+    if (!isfinite(x) || !isfinite(y)) {
+        s_bounds_state = -1;
+        return;
+    }
+    if (!s_bounds_state) {
+        s_min_x = s_max_x = x;
+        s_min_y = s_max_y = y;
+        s_bounds_state = 1;
+        return;
+    }
+    if (x < s_min_x) s_min_x = x;
+    if (x > s_max_x) s_max_x = x;
+    if (y < s_min_y) s_min_y = y;
+    if (y > s_max_y) s_max_y = y;
+}
+
+static void bounds_take(Batch *b) {
+    int valid = s_bounds_state == 1;
+    b->min_x = valid ? s_min_x : NAN;
+    b->min_y = valid ? s_min_y : NAN;
+    b->max_x = valid ? s_max_x : NAN;
+    b->max_y = valid ? s_max_y : NAN;
+    s_bounds_state = 0;
+}
+
 static float snap16(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
 
 static void put_vert(float x, float y, float z, float rw, float u, float v, float fog,
                      int r, int g, int b, int a) {
     GpuVert *o = &s_vmap[s_nverts++];
-    o->x = snap16(x); o->y = snap16(y); o->z = z; o->rw = rw;
+    x = snap16(x); y = snap16(y);          /* the mapping is slow to read back */
+    bounds_add(x, y);
+    o->x = x; o->y = y; o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
     uint32_t cr = (uint32_t)(r < 0 ? 0 : r > 255 ? 255 : r);
     uint32_t cg = (uint32_t)(g < 0 ? 0 : g > 255 ? 255 : g);
@@ -3087,8 +3118,9 @@ static void put_vert(float x, float y, float z, float rw, float u, float v, floa
 static void put_vert_ui(float ux, float uy, float z, float rw, float u, float v, float fog,
                         int r, int g, int b, int a) {
     GpuVert *o = &s_vmap[s_nverts++];
-    o->x = (ux / (float)s_ui->w) * 512.0f;
-    o->y = (uy / (float)s_ui->h) * 272.0f;
+    float x = (ux / (float)s_ui->w) * 512.0f, y = (uy / (float)s_ui->h) * 272.0f;
+    bounds_add(x, y);
+    o->x = x; o->y = y;
     o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
     uint32_t cr = (uint32_t)(r < 0 ? 0 : r > 255 ? 255 : r);
@@ -3400,6 +3432,7 @@ static int state_get(int persp, int sprite, Batch *out) {
 }
 
 static void append(Batch *b, uint32_t first, uint32_t count) {
+    bounds_take(b);
     if (b->sw <= 0 || count == 0) return;
     if (s_stage_log)
         s_stage_vertices += count;
@@ -3414,6 +3447,11 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
             !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
             !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset &&
             last->pset == b->pset) {
+            /* Written so that an unknown bound (NAN) stays unknown. */
+            if (!(last->min_x <= b->min_x)) last->min_x = isnan(last->min_x) ? NAN : b->min_x;
+            if (!(last->min_y <= b->min_y)) last->min_y = isnan(last->min_y) ? NAN : b->min_y;
+            if (!(last->max_x >= b->max_x)) last->max_x = isnan(last->max_x) ? NAN : b->max_x;
+            if (!(last->max_y >= b->max_y)) last->max_y = isnan(last->max_y) ? NAN : b->max_y;
             last->count += count;
             return;
         }
@@ -3590,6 +3628,7 @@ static int hook_transform_draw(const GeTnlDraw *draw) {
         batch.first = index_first;
         batch.count = draw->index_count;
     }
+    batch.min_x = batch.min_y = batch.max_x = batch.max_y = NAN; /* transformed on the GPU */
     s_batch[s_nbatch++] = batch;
     if (points)
         s_cnt_line += draw->index_count;
@@ -3650,6 +3689,7 @@ static int hook_through_sprite_compact(
         memset(destination, 0, sizeof(*destination));
         destination->position[0] = source[i]->x;
         destination->position[1] = source[i]->y;
+        bounds_add(floorf(source[i]->x), floorf(source[i]->y));
         destination->position[2] = source[i]->z;
         destination->texcoord[0] = source[i]->u;
         destination->texcoord[1] = source[i]->v;

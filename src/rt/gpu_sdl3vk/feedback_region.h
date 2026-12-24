@@ -35,9 +35,9 @@ static inline float ge_vk_region_clamp(float value, int32_t low, int32_t high) {
 
 static inline GeVkRegion ge_vk_draw_damage(
     float min_x, float min_y, float max_x, float max_y,
-    uint32_t scale, GeVkRegion scissor) {
-    float x0 = min_x * (float)scale, y0 = min_y * (float)scale;
-    float x1 = max_x * (float)scale, y1 = max_y * (float)scale;
+    float scale_x, float scale_y, GeVkRegion scissor) {
+    float x0 = min_x * scale_x, y0 = min_y * scale_y;
+    float x1 = max_x * scale_x, y1 = max_y * scale_y;
     if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1))
         return scissor;
     GeVkRegion result = {
@@ -73,6 +73,38 @@ static inline int ge_vk_feedback_copy_region(
         *copy = snapshot->dirty;
     }
     snapshot->dirty = (GeVkRegion){0, 0, 0, 0};
+    return 1;
+}
+
+static inline GeVkRegion ge_vk_region_intersect(GeVkRegion a, GeVkRegion b) {
+    if (a.x0 < b.x0) a.x0 = b.x0;
+    if (a.y0 < b.y0) a.y0 = b.y0;
+    if (a.x1 > b.x1) a.x1 = b.x1;
+    if (a.y1 > b.y1) a.y1 = b.y1;
+    return a;
+}
+
+/* A destination-aware draw reads the target only where it writes, from a copy made before it. Draws
+ * that do not touch each other can share one copy: a group collects them until one would read what an
+ * earlier draw of the group has written. */
+enum { GE_VK_GROUP_DRAWS = 64 };
+
+typedef struct GeVkDestinationGroup {
+    GeVkRegion written[GE_VK_GROUP_DRAWS];
+    GeVkRegion copies[GE_VK_GROUP_DRAWS]; /* what the destination-aware draws read */
+    uint32_t draws, copy_count;
+} GeVkDestinationGroup;
+
+/* Adds the next draw. Returns 0, without adding it, when the group must end before it. */
+static inline int ge_vk_destination_group_add(
+    GeVkDestinationGroup *group, GeVkRegion area, int reads_destination) {
+    if (group->draws == GE_VK_GROUP_DRAWS) return 0;
+    if (reads_destination) {
+        for (uint32_t i = 0; i < group->draws; i++)
+            if (ge_vk_region_overlaps(group->written[i], area)) return 0;
+        if (!ge_vk_region_empty(area)) group->copies[group->copy_count++] = area;
+    }
+    group->written[group->draws++] = area;
     return 1;
 }
 

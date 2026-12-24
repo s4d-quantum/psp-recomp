@@ -444,7 +444,7 @@ Set these environment variables before running the game to control runtime featu
   D3D12 in a D3D12-enabled build and otherwise retains the build's default.
 - `SR_GPU=vk`: Use the Vulkan GE backend (SDL3/Vulkan build).
 - `SR_GPU=sw`: Explicitly use the reference software rasterizer.
-- `SR_GPU_FULL_FEEDBACK=1`: Force full Vulkan feedback snapshots for
+- `SR_GPU_FULL_FEEDBACK=1`: Force full Vulkan feedback and destination snapshots for
   differential diagnostics.
 - `SR_GPU_PRESENT_REPEATS=1`: Force Vulkan presentation of unchanged GPU
   frames for differential diagnostics.

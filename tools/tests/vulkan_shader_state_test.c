@@ -322,11 +322,11 @@ static void test_feedback_regions(void) {
         fail("unchanged feedback snapshot was not reused");
 
     GeVkRegion scissor = {5, 6, 40, 45};
-    GeVkRegion bounds = ge_vk_draw_damage(2.5f, 3.5f, 7.25f, 8.25f, 4, scissor);
+    GeVkRegion bounds = ge_vk_draw_damage(2.5f, 3.5f, 7.25f, 8.25f, 4, 4, scissor);
     GeVkRegion expected = {9, 13, 31, 35};
     if (memcmp(&bounds, &expected, sizeof(bounds)) != 0)
         fail("scaled feedback damage bounds");
-    bounds = ge_vk_draw_damage(NAN, 1.0f, 2.0f, 3.0f, 4, scissor);
+    bounds = ge_vk_draw_damage(NAN, 1.0f, 2.0f, 3.0f, 4, 4, scissor);
     if (memcmp(&bounds, &scissor, sizeof(bounds)) != 0)
         fail("non-finite feedback bounds must use the scissor");
 
@@ -486,6 +486,64 @@ static void test_tnl_classes(void) {
         fail("null GPU T&L class output accepted");
 }
 
+/* Runs random draws, some of which read the target through a copy, once with a full copy before each
+ * of those and once with the grouped partial copies. Both must read and write the same values. */
+static void test_destination_groups(void) {
+    enum { W = 16, H = 12, DRAWS = 200 };
+    static struct { GeVkRegion area; int reads; } draws[DRAWS];
+    uint32_t reference[W * H], target[W * H], copy[W * H];
+    uint32_t seed = 0x2468ace1u, copies = 0, readers = 0;
+    GeVkDestinationGroup group;
+    GeVkRegion left = {0, 0, 4, 4}, right = {4, 0, 8, 4}, overlap = {3, 3, 5, 5};
+
+    group.draws = group.copy_count = 0;
+    if (!ge_vk_destination_group_add(&group, left, 1) ||
+        !ge_vk_destination_group_add(&group, right, 1) || group.copy_count != 2)
+        fail("separate draws must share a destination copy");
+    if (ge_vk_destination_group_add(&group, overlap, 1))
+        fail("a draw read what its own group had written");
+    if (!ge_vk_destination_group_add(&group, overlap, 0) || group.copy_count != 2)
+        fail("a draw that does not read the target must not end the group");
+
+    memset(reference, 0, sizeof reference);
+    memset(target, 0, sizeof target);
+    memset(copy, 0xff, sizeof copy);
+    for (int i = 0; i < DRAWS; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        draws[i].area.x0 = (int32_t)(seed >> 8) % W;
+        draws[i].area.y0 = (int32_t)(seed >> 16) % H;
+        draws[i].area.x1 = draws[i].area.x0 + (int32_t)(seed >> 24) % 5;
+        draws[i].area.y1 = draws[i].area.y0 + (int32_t)(seed >> 28) % 5;
+        draws[i].area = ge_vk_region_intersect(draws[i].area, (GeVkRegion){0, 0, W, H});
+        draws[i].reads = (seed >> 5 & 3u) != 0;
+        readers += (uint32_t)draws[i].reads;
+    }
+    for (int i = 0, ready = 0; i < DRAWS; i++) {
+        if (draws[i].reads && i >= ready) {
+            group.draws = group.copy_count = 0;
+            for (ready = i; ready < DRAWS; ready++)
+                if (!ge_vk_destination_group_add(&group, draws[ready].area, draws[ready].reads))
+                    break;
+            for (uint32_t c = 0; c < group.copy_count; c++)
+                for (int y = group.copies[c].y0; y < group.copies[c].y1; y++)
+                    for (int x = group.copies[c].x0; x < group.copies[c].x1; x++)
+                        copy[y * W + x] = target[y * W + x];
+            copies++;
+        }
+        for (int y = draws[i].area.y0; y < draws[i].area.y1; y++)
+            for (int x = draws[i].area.x0; x < draws[i].area.x1; x++) {
+                int at = y * W + x;
+                reference[at] = (draws[i].reads ? reference[at] * 31u : 0u) + (uint32_t)i + 1u;
+                target[at] = (draws[i].reads ? copy[at] * 31u : 0u) + (uint32_t)i + 1u;
+            }
+        if (memcmp(reference, target, sizeof target)) {
+            fail("grouped destination copies differ from full copies");
+            return;
+        }
+    }
+    if (copies >= readers) fail("grouping saved no destination copies");
+}
+
 int main(void) {
     test_direct_classification();
     test_stencil_classification();
@@ -496,6 +554,7 @@ int main(void) {
     test_indexed_palette_keys();
     test_present_cache();
     test_feedback_regions();
+    test_destination_groups();
     test_present_layout();
     test_upload_scale();
     test_tnl_classes();

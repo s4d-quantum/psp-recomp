@@ -157,7 +157,9 @@ Vulkan fixed-function state is used only when
 All other draws use a destination-aware fragment path:
 
 1. End the current render pass.
-2. Snapshot the prior RGBA8 color and D16 depth.
+2. Snapshot the prior RGBA8 color and D16 depth where the draw can write. The
+   copy also covers the draws after it, until one would read what an earlier one
+   of them has written.
 3. Restart rendering with blending disabled and depth comparison set to
    `ALWAYS`.
 4. Evaluate texture combine, alpha/color tests, stencil fail/depth-fail/pass,
@@ -273,7 +275,8 @@ scaling with the Khronos validation layer.
 - `SR_GPU_SAFE=1`: materialize a presented target into guest VRAM; intended
   for guest-frame captures and diagnostics.
 - `SR_GPU_FULL_FEEDBACK=1`: copy the complete feedback image on every
-  self-feedback draw for differential diagnostics.
+  self-feedback draw, and the complete color and depth images before every
+  destination-aware draw, for differential diagnostics.
 - `SR_GPU_PRESENT_REPEATS=1`: present unchanged GPU frames instead of reusing
   the last display for differential diagnostics.
 - `SR_VK_SCALE=1` through `8`: override the configured internal resolution
