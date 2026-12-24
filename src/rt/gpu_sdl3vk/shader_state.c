@@ -2,6 +2,9 @@
 
 #include <string.h>
 
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+
 static int blend_factor_compatible(
     uint32_t factor, uint32_t fixed_color) {
     return factor <= 5u ||
@@ -94,18 +97,7 @@ int ge_vk_indexed_framebuffer_compatible(
 
 uint64_t ge_vk_texture_palette_key(const GeState *state) {
     if (!state || state->tex_fmt < 4u || state->tex_fmt > 7u) return 0;
-    uint64_t hash = 1469598103934665603ull;
-    const uint8_t *bytes = (const uint8_t *)state->clutram;
-    for (size_t i = 0; i < sizeof(state->clutram); i++) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ull;
-    }
-    bytes = (const uint8_t *)&state->clut_fmt;
-    for (size_t i = 0; i < sizeof(state->clut_fmt); i++) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ull;
-    }
-    return hash;
+    return XXH3_64bits_withSeed(state->clutram, sizeof(state->clutram), state->clut_fmt);
 }
 
 static uint32_t pack_dimensions(int width, int height) {

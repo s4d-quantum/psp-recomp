@@ -2152,12 +2152,7 @@ static int begin_target(void) {
 
 /* ---- texture cache (RAM textures, decoded by ge.c's reference sampler) ------------------- */
 
-static uint64_t fnv64(uint64_t h, const void *data, size_t n) {
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
-    return h;
-}
-
+/* Hash of the stored texels. Runs for every textured draw; TexKey has the format and size. */
 static int tex_hash(uint64_t *result) {
     uint64_t bytes = ge_texture_level_byte_size(s_ge, 0);
     uint64_t last = (uint64_t)s_ge->tex_addr + bytes - 1u;
@@ -2169,10 +2164,7 @@ static int tex_hash(uint64_t *result) {
     }
     sr_prepare_read(s_ge->tex_addr, (uint32_t)bytes);
     if (s_error) return 0;
-    const uint8_t *p = (const uint8_t *)SR_HOST(s_ge->tex_addr);
-    uint64_t h = 1469598103934665603ull;
-    h = fnv64(h, &bytes, sizeof(bytes));
-    *result = fnv64(h, p, (size_t)bytes);
+    *result = sr_texrep_xxh3_64(SR_HOST(s_ge->tex_addr), (size_t)bytes);
     return 1;
 }
 
@@ -2777,8 +2769,7 @@ static int tex_make(
 
 static VkDescriptorSet palette_get(void) {
     uint32_t format = s_ge->clut_fmt & 3u;
-    uint64_t hash = fnv64(1469598103934665603ull, s_ge->clutram, sizeof(s_ge->clutram));
-    hash = fnv64(hash, &format, sizeof(format));
+    uint64_t hash = sr_texrep_xxh3_64(s_ge->clutram, sizeof(s_ge->clutram));
     PaletteEnt *entry = NULL;
     int replace = s_palette_n >= MAX_PALETTE;
     for (int i = 0; i < s_palette_n; i++) {

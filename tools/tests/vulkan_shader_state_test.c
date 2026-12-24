@@ -269,6 +269,13 @@ static void test_indexed_palette_keys(void) {
         if (ge_vk_texture_palette_key(&state) != original)
             fail("unchanged indexed palette key not stable");
     }
+    uint64_t blank = ge_vk_texture_palette_key(&state);
+    for (size_t i = 0; i < sizeof(state.clutram); i++) {
+        state.clutram[i] ^= 1u;
+        if (ge_vk_texture_palette_key(&state) == blank)
+            fail("palette byte omitted from texture key");
+        state.clutram[i] ^= 1u;
+    }
     state.tex_fmt = 3;
     if (ge_vk_texture_palette_key(&state) != 0)
         fail("direct-color texture depends on palette");
