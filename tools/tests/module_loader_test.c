@@ -51,6 +51,7 @@ struct SrBlockAlloc {
     uint32_t size;
     uint32_t allocated_size;
     int allocated;
+    uint32_t second;           /* address of a second block, right after the first; 0 = none */
 };
 
 static SrBlockAlloc test_allocator;
@@ -73,8 +74,14 @@ uint32_t sr_ba_alloc(
     (void)from_top;
     (void)tag;
     uint32_t rounded = (*size + 0xffu) & ~0xffu;
-    if (allocator->allocated || !rounded || rounded > allocator->size)
+    if (!rounded || rounded > allocator->size)
         return SR_BA_FAIL;
+    if (allocator->allocated) {
+        if (allocator->second || rounded > allocator->size - allocator->allocated_size)
+            return SR_BA_FAIL;
+        *size = rounded;
+        return allocator->second = allocator->base + allocator->allocated_size;
+    }
     allocator->allocated = 1;
     allocator->allocated_size = rounded;
     *size = rounded;
@@ -101,6 +108,10 @@ void sr_checkpoint_note_module(
 }
 
 int sr_ba_free(SrBlockAlloc *allocator, uint32_t position) {
+    if (allocator->second && position == allocator->second) {
+        allocator->second = 0;
+        return 1;
+    }
     if (!allocator->allocated || position != allocator->base)
         return 0;
     allocator->allocated = 0;
@@ -378,6 +389,7 @@ static void reset_runtime(void) {
     test_allocator.size = TEST_REGION_SIZE;
     test_allocator.allocated_size = 0;
     test_allocator.allocated = 0;
+    test_allocator.second = 0;
     next_uid = 0x110;
     memset(unregistered_uids, 0, sizeof(unregistered_uids));
     unregistered_count = 0;
