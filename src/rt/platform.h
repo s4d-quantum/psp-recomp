@@ -26,6 +26,10 @@ int sr_file_version_equal(
 int sr_file_commit(FILE *file);
 int sr_file_replace(const char *source, const char *destination);
 int sr_file_remove(const char *path);
+/* Renames a folder; the destination must not be there. */
+int sr_dir_move(const char *source, const char *destination);
+/* Removes an empty folder. */
+int sr_dir_remove(const char *path);
 
 #ifdef _WIN32
 

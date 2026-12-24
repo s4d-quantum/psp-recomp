@@ -136,6 +136,28 @@ static void test_replace(void) {
     CHECK(file_is(store.savedata, "TEST00001001/DATA.BIN", "two"));
     CHECK(!exists(root, "ms0/PSP/.sr-save-staging"));
 
+    /* The same without a restart: the only copy must not be deleted. */
+    put_file(root, "ms0/PSP/.sr-save-staging/old/TEST00001008/DATA.BIN", "kept");
+    CHECK(sr_save_store_begin(&store, "TEST00001008", stage, sizeof(stage)));
+    CHECK(file_is(stage, "DATA.BIN", "kept"));
+    sr_save_store_abort(&store, "TEST00001008");
+    CHECK(file_is(store.savedata, "TEST00001008/DATA.BIN", "kept"));
+    CHECK(sr_save_store_begin(&store, "TEST00001007", stage, sizeof(stage)));
+    put_file(stage, "DATA.BIN", "new");
+    put_file(root, "ms0/PSP/.sr-save-staging/old/TEST00001007/DATA.BIN", "kept");
+    CHECK(sr_save_store_commit(&store, "TEST00001007"));
+    CHECK(file_is(store.savedata, "TEST00001007/DATA.BIN", "new"));
+    CHECK(!exists(root, "ms0/PSP/.sr-save-staging"));
+
+    /* Stopped while a save was written in place; an unfinished copy does not count. */
+    put_file(root, "ms0/PSP/.sr-save-staging/back/TEST00001001/DATA.BIN", "whole");
+    put_file(root, "ms0/PSP/.sr-save-staging/tmp/TEST00001008/DATA.BIN", "ha");
+    sr_save_store_recover(&store);
+    CHECK(file_is(store.savedata, "TEST00001001/DATA.BIN", "whole"));
+    CHECK(file_is(store.savedata, "TEST00001008/DATA.BIN", "kept"));
+    CHECK(!exists(root, "ms0/PSP/.sr-save-staging"));
+    CHECK(save(folder, "two"));
+
     CHECK(!sr_save_store_begin(&store, "../x", stage, sizeof(stage)));
     CHECK(!sr_save_folder_valid(""));
     CHECK(!sr_save_folder_valid("."));
@@ -143,6 +165,30 @@ static void test_replace(void) {
     CHECK(!sr_save_folder_valid("a\\b"));
     CHECK(sr_save_folder_valid("TEST00001001"));
 }
+
+#ifndef _WIN32
+/* Folders in SAVEDATA cannot be renamed or added, but the files in them can be written. */
+static void test_in_place(void) {
+    char stage[SR_PATH_MAX];
+    if (geteuid() == 0) return; /* root may do everything */
+    CHECK(save("TEST00001006", "one"));
+    CHECK(chmod(store.savedata, 0500) == 0);
+    CHECK(save("TEST00001006", "two"));
+    CHECK(file_is(store.savedata, "TEST00001006/DATA.BIN", "two"));
+    CHECK(!exists(root, "ms0/PSP/.sr-save-staging"));
+    CHECK(!save("TEST00001010", "new"));
+
+    /* It cannot be written either: the old save stays, and the way back too. */
+    path_of(stage, sizeof(stage), store.savedata, "TEST00001006/DATA.BIN");
+    CHECK(chmod(stage, 0400) == 0);
+    CHECK(!save("TEST00001006", "three"));
+    CHECK(file_is(store.savedata, "TEST00001006/DATA.BIN", "two"));
+    CHECK(chmod(stage, 0600) == 0 && chmod(store.savedata, 0700) == 0);
+    sr_save_store_recover(&store);
+    CHECK(file_is(store.savedata, "TEST00001006/DATA.BIN", "two"));
+    CHECK(!exists(root, "ms0/PSP/.sr-save-staging"));
+}
+#endif
 
 static void test_ring(void) {
     static SrSaveBackup backups[32];
@@ -388,6 +434,9 @@ int main(void) {
     if (!sr_save_store_init(&store, memstick, backups)) return 2;
     test_sfo();
     test_replace();
+#ifndef _WIN32
+    test_in_place();
+#endif
     test_ring();
     test_copy();
     test_command();

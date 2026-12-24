@@ -8,9 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef _WIN32
-#include <sys/utime.h>
-#else
+#ifndef _WIN32
 #include <dirent.h>
 #include <utime.h>
 #endif
@@ -48,24 +46,73 @@ static int join(char *out, size_t size, const char *left, const char *right) {
     return 1;
 }
 
-static EntryKind entry_kind(const char *path, int64_t *modified, uint64_t *size) {
 #ifdef _WIN32
-    struct _stat64 status;
-    if (_stat64(path, &status) != 0) return ENTRY_NONE;
+#define FILETIME_1970 116444736000000000ll /* 100 ns units since 1601 */
+
+/* A symbolic link or a junction. Files of sync clients are reparse points too, but no links. */
+static int is_link(const char *path, DWORD attributes) {
+    WIN32_FIND_DATAA data;
+    if (!(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    HANDLE find = FindFirstFileA(path, &data);
+    if (find == INVALID_HANDLE_VALUE) return 0;
+    FindClose(find);
+    return data.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+           data.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+static EntryKind entry_kind(const char *path, int64_t *modified, uint64_t *size) {
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &data)) {
+        DWORD error = GetLastError();
+        errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+        return ENTRY_NONE;
+    }
+    if (is_link(path, data.dwFileAttributes)) return ENTRY_LINK;
+    if (modified) {
+        int64_t written = (int64_t)((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32 |
+                                    data.ftLastWriteTime.dwLowDateTime);
+        *modified = (written - FILETIME_1970) / 10000000;
+    }
+    if (size) *size = (uint64_t)data.nFileSizeHigh << 32 | data.nFileSizeLow;
+    return (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? ENTRY_DIR : ENTRY_FILE;
+}
+
+/* Unlike _stat64, this takes "C:/folder/" and "C:". */
+static int is_dir(const char *path) {
+    DWORD attributes = GetFileAttributesA(path);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static void set_modified(const char *path, int64_t modified) {
+    uint64_t written = (uint64_t)(modified * 10000000 + FILETIME_1970);
+    FILETIME time = {(DWORD)written, (DWORD)(written >> 32)};
+    HANDLE file = CreateFileA(
+        path, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    (void)SetFileTime(file, NULL, NULL, &time);
+    CloseHandle(file);
+}
 #else
+static EntryKind entry_kind(const char *path, int64_t *modified, uint64_t *size) {
     struct stat status;
     if (lstat(path, &status) != 0) return ENTRY_NONE;
     if (S_ISLNK(status.st_mode)) return ENTRY_LINK;
-#endif
     if (modified) *modified = (int64_t)status.st_mtime;
     if (size) *size = (uint64_t)status.st_size;
-    return (status.st_mode & _S_IFDIR) ? ENTRY_DIR : ENTRY_FILE;
+    return S_ISDIR(status.st_mode) ? ENTRY_DIR : ENTRY_FILE;
 }
 
 static int is_dir(const char *path) {
-    struct _stat64 status;
-    return _stat64(path, &status) == 0 && (status.st_mode & _S_IFDIR) != 0;
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISDIR(status.st_mode);
 }
+
+static void set_modified(const char *path, int64_t modified) {
+    struct utimbuf times = {(time_t)modified, (time_t)modified};
+    (void)utime(path, &times);
+}
+#endif
 
 static int make_dirs(const char *path) {
     char work[SR_PATH_MAX];
@@ -96,7 +143,8 @@ static int listing_add(Listing *list, const char *dir, const char *name) {
     Entry *entry = &list->entries[list->count];
     snprintf(entry->name, sizeof(entry->name), "%s", name);
     entry->kind = entry_kind(path, &entry->modified, &entry->size);
-    if (entry->kind != ENTRY_NONE) list->count++;
+    if (entry->kind == ENTRY_NONE) return errno == ENOENT || fail("cannot read", path);
+    list->count++;
     return 1;
 }
 
@@ -115,13 +163,18 @@ static int list_dir(const char *dir, Listing *list) {
         do {
             ok = listing_add(list, dir, data.name);
         } while (ok && _findnext(find, &data) == 0);
+        if (ok && errno != ENOENT) ok = fail("cannot list", dir); /* not the end of the folder */
         _findclose(find);
+    } else if (ok && errno != ENOENT) {
+        ok = fail("cannot list", dir);
     }
 #else
     DIR *stream = opendir(dir);
     if (stream) {
         const struct dirent *item;
-        while (ok && (item = readdir(stream)) != NULL) ok = listing_add(list, dir, item->d_name);
+        while (ok && (errno = 0, item = readdir(stream)) != NULL)
+            ok = listing_add(list, dir, item->d_name);
+        if (ok && errno) ok = fail("cannot list", dir);
         closedir(stream);
     } else if (errno != ENOENT) {
         ok = fail("cannot list", dir);
@@ -140,6 +193,8 @@ static int list_dir(const char *dir, Listing *list) {
 static int remove_tree(const char *path, int depth) {
     EntryKind kind = entry_kind(path, NULL, NULL);
     if (kind == ENTRY_NONE) return 1;
+    /* Windows removes a link to a folder like a folder; what it points to stays. */
+    if (kind == ENTRY_LINK && is_dir(path) && sr_dir_remove(path)) return 1;
     if (kind != ENTRY_DIR) return sr_file_remove(path) ? 1 : fail("cannot remove", path);
     Listing list;
     int ok = depth < TREE_DEPTH && list_dir(path, &list);
@@ -150,7 +205,7 @@ static int remove_tree(const char *path, int depth) {
              remove_tree(child, depth + 1);
     }
     free(list.entries);
-    return ok && (_rmdir(path) == 0 || fail("cannot remove", path));
+    return ok && (sr_dir_remove(path) || fail("cannot remove", path));
 }
 
 uint8_t *sr_save_read_file(const char *path, size_t limit, size_t *size) {
@@ -181,14 +236,7 @@ static int copy_file(const char *from, const char *to, int64_t modified, int com
     if (file && fclose(file) != 0) ok = 0;
     free(data);
     if (!ok) return fail("cannot write", to);
-    /* The date of a save is the date of its files. */
-#ifdef _WIN32
-    struct _utimbuf times = {(time_t)modified, (time_t)modified};
-    (void)_utime(to, &times);
-#else
-    struct utimbuf times = {(time_t)modified, (time_t)modified};
-    (void)utime(to, &times);
-#endif
+    set_modified(to, modified); /* the date of a save is the date of its files */
     return 1;
 }
 
@@ -352,35 +400,72 @@ static int stage_path(
            join(parent, sizeof(parent), store->staging, part) && join(out, size, parent, folder);
 }
 
+/* The staging folder has these parts, each with one folder per save:
+ *   new   what the game writes now
+ *   old   the save that was renamed out of the way; not needed once the new one is in place
+ *   back  a full copy of a save that is being written over in place; it counts until it is gone
+ *   tmp   unfinished copies and what is being deleted; never needed */
 static void clean_staging(const SrSaveStore *store) {
-    static const char *const kParts[] = {"new", "old"};
+    static const char *const kParts[] = {"new", "old", "back", "tmp"};
     char path[SR_PATH_MAX];
     /* Only removes empty folders, so anything left over stays for the next recovery. */
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 4; i++)
         if (join(path, sizeof(path), store->staging, kParts[i])) (void)_rmdir(path);
     (void)_rmdir(store->staging);
 }
 
+/* An empty place for a save in one of the parts. */
+static int stage_make(
+    const SrSaveStore *store, const char *part, const char *folder, char *out, size_t size) {
+    char parent[SR_PATH_MAX];
+    return stage_path(store, part, folder, out, size) &&
+           join(parent, sizeof(parent), store->staging, part) && make_dirs(parent) &&
+           remove_tree(out, 0);
+}
+
+/* Moves the folder away before deleting it, so that half of it is never taken for a save. */
+static void discard(const SrSaveStore *store, const char *folder, const char *path) {
+    char trash[SR_PATH_MAX];
+    if (entry_kind(path, NULL, NULL) == ENTRY_NONE) return;
+    int moved = stage_make(store, "tmp", folder, trash, sizeof(trash)) && sr_dir_move(path, trash);
+    (void)remove_tree(moved ? trash : path, 0);
+}
+
+/* After a commit that failed half-way or was cut short: brings the save back if it is not whole.
+ * Fails if that is not possible; the save must not be written then. */
+static int put_back(const SrSaveStore *store, const char *folder) {
+    char old[SR_PATH_MAX], back[SR_PATH_MAX], current[SR_PATH_MAX];
+    if (!stage_path(store, "old", folder, old, sizeof(old)) ||
+        !stage_path(store, "back", folder, back, sizeof(back)) ||
+        !join(current, sizeof(current), store->savedata, folder))
+        return 0;
+    if (entry_kind(back, NULL, NULL) != ENTRY_NONE) {
+        if (!copy_tree(back, current, 1, 0)) return fail("cannot put back", current);
+        discard(store, folder, back);
+    } else if (entry_kind(old, NULL, NULL) == ENTRY_NONE) {
+        return 1;
+    } else if (entry_kind(current, NULL, NULL) != ENTRY_NONE) {
+        discard(store, folder, old); /* the new save was already in place */
+        return 1;
+    } else if (!sr_dir_move(old, current)) {
+        return fail("cannot put back", current);
+    }
+    fprintf(stderr, "saves: put back %s after an unfinished save\n", folder);
+    return 1;
+}
+
 void sr_save_store_recover(const SrSaveStore *store) {
-    char part[SR_PATH_MAX], from[SR_PATH_MAX], to[SR_PATH_MAX];
+    static const char *const kKept[] = {"back", "old"}, *const kUnfinished[] = {"new", "tmp"};
+    char part[SR_PATH_MAX];
     Listing list;
     if (!is_dir(store->staging)) return;
-    if (join(part, sizeof(part), store->staging, "old") && list_dir(part, &list)) {
-        for (int i = 0; i < list.count; i++) {
-            const char *folder = list.entries[i].name;
-            if (!join(from, sizeof(from), part, folder) ||
-                !join(to, sizeof(to), store->savedata, folder))
-                continue;
-            if (entry_kind(to, NULL, NULL) != ENTRY_NONE)
-                (void)remove_tree(from, 0); /* the new save was already in place */
-            else if (sr_file_replace(from, to))
-                fprintf(stderr, "saves: put back %s after an unfinished save\n", folder);
-            else
-                fail("cannot put back", to);
-        }
+    for (int k = 0; k < 2; k++) {
+        if (!join(part, sizeof(part), store->staging, kKept[k]) || !list_dir(part, &list)) continue;
+        for (int i = 0; i < list.count; i++) (void)put_back(store, list.entries[i].name);
         free(list.entries);
     }
-    if (join(part, sizeof(part), store->staging, "new")) (void)remove_tree(part, 0);
+    for (int k = 0; k < 2; k++)
+        if (join(part, sizeof(part), store->staging, kUnfinished[k])) (void)remove_tree(part, 0);
     clean_staging(store);
 }
 
@@ -390,7 +475,7 @@ int sr_save_store_begin(
     if (!stage_path(store, "new", folder, stage, stage_size) ||
         !join(current, sizeof(current), store->savedata, folder))
         return 0;
-    if (!remove_tree(stage, 0)) return 0;
+    if (!put_back(store, folder) || !remove_tree(stage, 0)) return 0;
     if (is_dir(current) ? copy_tree(current, stage, 1, 0) : make_dirs(stage)) return 1;
     sr_save_store_abort(store, folder);
     return 0;
@@ -399,32 +484,50 @@ int sr_save_store_begin(
 void sr_save_store_abort(const SrSaveStore *store, const char *folder) {
     char stage[SR_PATH_MAX];
     if (stage_path(store, "new", folder, stage, sizeof(stage))) (void)remove_tree(stage, 0);
+    (void)put_back(store, folder);
     clean_staging(store);
 }
 
+/* For a save folder that is a link or cannot be renamed. */
+static int write_over(
+    const SrSaveStore *store, const char *folder, const char *stage, const char *current) {
+    char copy[SR_PATH_MAX], back[SR_PATH_MAX];
+    if (!stage_make(store, "tmp", folder, copy, sizeof(copy)) ||
+        !stage_make(store, "back", folder, back, sizeof(back)) || !copy_tree(current, copy, 1, 0))
+        return 0;
+    if (!sr_dir_move(copy, back)) return fail("cannot keep a copy of", current);
+    if (!copy_tree(stage, current, 1, 0)) {
+        (void)put_back(store, folder);
+        return 0;
+    }
+    discard(store, folder, back);
+    return 1;
+}
+
+/* For a new save when the staging folder cannot be renamed into place. */
+static int write_new(const char *stage, const char *current) {
+    if (_mkdir(current) != 0) return fail("cannot make", current);
+    if (copy_tree(stage, current, 1, 0)) return 1;
+    (void)remove_tree(current, 0);
+    return 0;
+}
+
 int sr_save_store_commit(const SrSaveStore *store, const char *folder) {
-    char stage[SR_PATH_MAX], old[SR_PATH_MAX], current[SR_PATH_MAX], part[SR_PATH_MAX];
+    char stage[SR_PATH_MAX], old[SR_PATH_MAX], current[SR_PATH_MAX];
     if (!stage_path(store, "new", folder, stage, sizeof(stage)) ||
-        !stage_path(store, "old", folder, old, sizeof(old)) ||
         !join(current, sizeof(current), store->savedata, folder) ||
-        !join(part, sizeof(part), store->staging, "old") || !make_dirs(part) ||
-        !make_dirs(store->savedata) || !remove_tree(old, 0))
+        !make_dirs(store->savedata) || !put_back(store, folder) ||
+        !stage_make(store, "old", folder, old, sizeof(old)))
         return 0;
     int ok;
     EntryKind kind = entry_kind(current, NULL, NULL);
     if (kind == ENTRY_NONE) {
-        ok = sr_file_replace(stage, current) || fail("cannot move the save to", current);
-    } else if (kind == ENTRY_DIR && sr_file_replace(current, old)) {
-        ok = sr_file_replace(stage, current);
-        if (!ok) {
-            fail("cannot move the save to", current);
-            (void)sr_file_replace(old, current);
-        } else {
-            (void)remove_tree(old, 0);
-        }
+        ok = sr_dir_move(stage, current) || write_new(stage, current);
+    } else if (kind == ENTRY_DIR && sr_dir_move(current, old)) {
+        ok = sr_dir_move(stage, current) || fail("cannot move the save to", current);
+        (void)put_back(store, folder); /* or deletes the old one */
     } else {
-        /* A link, or a folder that cannot be renamed: write into it. */
-        ok = copy_tree(stage, current, 1, 0);
+        ok = write_over(store, folder, stage, current);
     }
     if (ok) (void)remove_tree(stage, 0);
     clean_staging(store);
@@ -570,7 +673,7 @@ int sr_save_store_backup(const SrSaveStore *store, const char *folder) {
     ok = next_backup_name(newest, name, sizeof(name)) &&
          join(path, sizeof(path), ring, name) && join(work, sizeof(work), ring, ".partial") &&
          remove_tree(work, 0) && copy_tree(current, work, 0, 0) &&
-         (sr_file_replace(work, path) || fail("cannot make the backup", path));
+         (sr_dir_move(work, path) || fail("cannot make the backup", path));
     for (int i = 0; ok && i < list.count + 1 - SR_SAVE_BACKUP_KEEP; i++)
         if (join(path, sizeof(path), ring, list.entries[i].name)) (void)remove_tree(path, 0);
 done:

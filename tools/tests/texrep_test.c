@@ -16,6 +16,7 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <io.h>
+#include <process.h>
 #define test_mkdir(p) _mkdir(p)
 #else
 #include <sys/stat.h>

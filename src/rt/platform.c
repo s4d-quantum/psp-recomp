@@ -69,14 +69,89 @@ int sr_file_commit(FILE *file) {
     return file && fflush(file) == 0 && _commit(_fileno(file)) == 0;
 }
 
+/* Virus scanners, the search indexer and sync clients open files for a moment after they change,
+ * and Windows refuses to rename or delete them (or their folder) meanwhile. */
+#define BUSY_TRIES 40
+#define BUSY_WAIT_MS 25u
+
+static int retry_busy(int *tries) {
+    DWORD error = GetLastError();
+    if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION &&
+         error != ERROR_LOCK_VIOLATION && error != ERROR_DIR_NOT_EMPTY) ||
+        ++*tries >= BUSY_TRIES)
+        return 0;
+    Sleep(BUSY_WAIT_MS);
+    return 1;
+}
+
+/* Callers report strerror(errno), which the Win32 functions do not set. */
+static int file_result(int ok) {
+    if (ok) return 1;
+    switch (GetLastError()) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION: errno = EACCES; break;
+    case ERROR_ALREADY_EXISTS:
+    case ERROR_FILE_EXISTS: errno = EEXIST; break;
+    case ERROR_DIR_NOT_EMPTY: errno = ENOTEMPTY; break;
+    case ERROR_NOT_SAME_DEVICE: errno = EXDEV; break;
+    case ERROR_DISK_FULL: errno = ENOSPC; break;
+    default: errno = EIO; break;
+    }
+    return 0;
+}
+
+static int path_missing(const char *path) {
+    DWORD error = GetLastError();
+    int missing = GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES;
+    SetLastError(error);
+    return missing;
+}
+
+/* Windows does not delete what is marked read-only. */
+static void clear_read_only(const char *path) {
+    DWORD attributes = GetFileAttributesA(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
+}
+
 int sr_file_replace(const char *source, const char *destination) {
-    return MoveFileExA(
-        source, destination,
-        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    int tries = 0, ok;
+    do {
+        ok = MoveFileExA(
+            source, destination,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    } while (!ok && retry_busy(&tries));
+    return file_result(ok);
 }
 
 int sr_file_remove(const char *path) {
-    return DeleteFileA(path) != 0;
+    int tries = 0, ok;
+    clear_read_only(path);
+    do {
+        ok = DeleteFileA(path) != 0;
+    } while (!ok && retry_busy(&tries));
+    return file_result(ok);
+}
+
+/* MOVEFILE_REPLACE_EXISTING is not allowed for folders. */
+int sr_dir_move(const char *source, const char *destination) {
+    int tries = 0, ok;
+    do {
+        ok = MoveFileExA(source, destination, MOVEFILE_WRITE_THROUGH) != 0;
+    } while (!ok && !path_missing(source) && path_missing(destination) && retry_busy(&tries));
+    return file_result(ok);
+}
+
+int sr_dir_remove(const char *path) {
+    int tries = 0, ok;
+    clear_read_only(path);
+    do {
+        ok = RemoveDirectoryA(path) != 0;
+    } while (!ok && retry_busy(&tries));
+    return file_result(ok);
 }
 
 #else
@@ -218,6 +293,14 @@ int sr_file_replace(const char *source, const char *destination) {
 
 int sr_file_remove(const char *path) {
     return unlink(path) == 0;
+}
+
+int sr_dir_move(const char *source, const char *destination) {
+    return rename(source, destination) == 0;
+}
+
+int sr_dir_remove(const char *path) {
+    return rmdir(path) == 0;
 }
 
 static int find_fill(
