@@ -399,6 +399,19 @@ int sr_vk_imgui_build_frame(
                 state->draft.turn_speed = static_cast<uint32_t>(turn_speed);
                 actions->live_changed = 1;
             }
+            static const char *const kPaceLabels[SR_PACE_COUNT] = {
+                "Walking Speed", "Card Cut-In Speed", "Camera Speed", "Shorter Pauses"
+            };
+            for (int group = 0; group < SR_PACE_COUNT; group++) {
+                int pace = static_cast<int>(state->draft.pace[group]);
+                if (ImGui::SliderInt(
+                        kPaceLabels[group], &pace, 1,
+                        static_cast<int>(SR_GRAPHICS_PACE_MAX), "%dx",
+                        ImGuiSliderFlags_AlwaysClamp)) {
+                    state->draft.pace[group] = static_cast<uint32_t>(pace);
+                    actions->live_changed = 1;
+                }
+            }
             bool fs = info->is_fullscreen != 0;
             if (ImGui::Checkbox("Fullscreen (F11)", &fs)) {
                 actions->toggle_fullscreen = 1;

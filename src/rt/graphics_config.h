@@ -17,6 +17,16 @@ extern "C" {
 #define SR_GRAPHICS_UI_SCALE_MIN 0.50f
 #define SR_GRAPHICS_UI_SCALE_MAX 4.00f
 #define SR_GRAPHICS_TURN_SPEED_MAX 8u
+#define SR_GRAPHICS_PACE_MAX 4u
+
+/* Parts of an action that can be made shorter, each by its own factor (pace_* settings). */
+enum SrPaceGroup {
+    SR_PACE_MOVE,
+    SR_PACE_CUTIN,
+    SR_PACE_CAMERA,
+    SR_PACE_WAIT,
+    SR_PACE_COUNT,
+};
 
 enum SrGraphicsRenderer {
     SR_GRAPHICS_RENDERER_AUTO,
@@ -84,6 +94,7 @@ typedef struct SrGraphicsConfig {
     int ui_scale_mode;
     int input_mode;
     uint32_t turn_speed;
+    uint32_t pace[SR_PACE_COUNT]; /* 1 = as the game has it */
 } SrGraphicsConfig;
 
 typedef struct SrGraphicsAutoCaps {
@@ -132,6 +143,12 @@ int sr_graphics_effective_ui_scale_mode(void);
 /* 1 to 8, or 0 when text is not one of them. */
 unsigned sr_graphics_turn_speed_from_text(const char *text);
 unsigned sr_graphics_effective_turn_speed(void);
+/* "move", "cutin", "camera" or "wait". */
+const char *sr_graphics_pace_name(int group);
+/* Reads "3" (all groups) or "move=2,cutin=4" into pace; groups not named keep their value.
+ * Returns 0 and changes nothing when text is not valid. */
+int sr_graphics_pace_from_text(const char *text, uint32_t pace[SR_PACE_COUNT]);
+unsigned sr_graphics_effective_pace(int group);
 const char *sr_graphics_input_mode_name(int input_mode);
 int sr_graphics_config_set_live(
     const SrGraphicsConfig *config, char *error, size_t error_size);

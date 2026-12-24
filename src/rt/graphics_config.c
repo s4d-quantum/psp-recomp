@@ -137,6 +137,45 @@ unsigned sr_graphics_turn_speed_from_text(const char *text) {
     return (unsigned)(text[0] - '0');
 }
 
+const char *sr_graphics_pace_name(int group) {
+    static const char *const names[SR_PACE_COUNT] = {"move", "cutin", "camera", "wait"};
+    return group >= 0 && group < SR_PACE_COUNT ? names[group] : NULL;
+}
+
+static unsigned pace_from_digit(const char *text) {
+    return text[0] >= '1' && text[0] <= '0' + (int)SR_GRAPHICS_PACE_MAX
+        ? (unsigned)(text[0] - '0') : 0u;
+}
+
+int sr_graphics_pace_from_text(const char *text, uint32_t pace[SR_PACE_COUNT]) {
+    uint32_t next[SR_PACE_COUNT];
+    unsigned value;
+    if (!text) return 0;
+    value = pace_from_digit(text);
+    if (value && !text[1]) {
+        for (int i = 0; i < SR_PACE_COUNT; i++) pace[i] = value;
+        return 1;
+    }
+    memcpy(next, pace, sizeof(next));
+    for (;;) {
+        int group = 0;
+        size_t length = 0;
+        for (; group < SR_PACE_COUNT; group++) {
+            length = strlen(sr_graphics_pace_name(group));
+            if (!strncmp(text, sr_graphics_pace_name(group), length) && text[length] == '=') break;
+        }
+        if (group == SR_PACE_COUNT) return 0;
+        text += length + 1u;
+        value = pace_from_digit(text);
+        if (!value) return 0;
+        next[group] = value;
+        if (!*++text) break;
+        if (*text++ != ',') return 0;
+    }
+    memcpy(pace, next, sizeof(next));
+    return 1;
+}
+
 int sr_graphics_ui_scale_mode_from_name(const char *name) {
     return ui_scale_mode_from_name(name);
 }
@@ -178,6 +217,7 @@ void sr_graphics_config_defaults(SrGraphicsConfig *config) {
     config->ui_scale = 1.00f;
     config->ui_scale_mode = SR_GRAPHICS_UI_SCALE_AUTO;
     config->turn_speed = 1u;
+    for (int i = 0; i < SR_PACE_COUNT; i++) config->pace[i] = 1u;
     config->input_mode = SR_GRAPHICS_INPUT_AUTO;
 }
 
@@ -635,6 +675,32 @@ int sr_graphics_config_parse(
             }
             seen |= setting;
             config->turn_speed = speed;
+        } else if (!strncmp(name, "pace_", 5)) {
+            uint32_t value_of[SR_PACE_COUNT] = {0};
+            int group = 0;
+            while (group < SR_PACE_COUNT && !text_equal(name + 5, sr_graphics_pace_name(group)))
+                group++;
+            if (group == SR_PACE_COUNT) {
+                set_error(
+                    error, error_size, line_number,
+                    "unknown setting", name);
+                return 0;
+            }
+            setting = 262144u << group;
+            if (!value[0] || value[1] || !sr_graphics_pace_from_text(value, value_of)) {
+                set_error(
+                    error, error_size, line_number,
+                    "pace settings must be whole numbers from 1 to 4", value);
+                return 0;
+            }
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            seen |= setting;
+            config->pace[group] = value_of[group];
         } else {
             set_error(
                 error, error_size, line_number,
@@ -824,6 +890,14 @@ static int validate_config(
             "graphics config contains invalid values", NULL);
         return 0;
     }
+    for (int i = 0; i < SR_PACE_COUNT; i++) {
+        if (config->pace[i] < 1u || config->pace[i] > SR_GRAPHICS_PACE_MAX) {
+            set_error(
+                error, error_size, 0,
+                "graphics config contains invalid values", NULL);
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -897,6 +971,22 @@ unsigned sr_graphics_effective_turn_speed(void) {
     return s_initialized ? s_config.turn_speed : 1u;
 }
 
+unsigned sr_graphics_effective_pace(int group) {
+    static const char *text; /* looked up once: game hooks ask many times per frame */
+    static int known;
+    if (group < 0 || group >= SR_PACE_COUNT) return 1u;
+    if (!known) {
+        text = getenv("SR_PACE");
+        known = 1;
+    }
+    if (text && !(s_initialized && s_live_aspect_override)) {
+        uint32_t pace[SR_PACE_COUNT];
+        for (int i = 0; i < SR_PACE_COUNT; i++) pace[i] = s_initialized ? s_config.pace[i] : 1u;
+        if (sr_graphics_pace_from_text(text, pace)) return pace[group];
+    }
+    return s_initialized ? s_config.pace[group] : 1u;
+}
+
 int sr_graphics_config_save(
     const SrGraphicsConfig *config, char *error, size_t error_size) {
     char temporary[1100];
@@ -943,7 +1033,7 @@ int sr_graphics_config_save(
     }
     ok = fprintf(
             file,
-        "# PSP recomp graphics config v7\n"
+        "# PSP recomp graphics config v8\n"
         "renderer = %s\n"
         "quality = %s\n"
         "internal_resolution = %u\n"
@@ -961,7 +1051,11 @@ int sr_graphics_config_save(
         "ui_scale = %.2f\n"
         "ui_scale_mode = %s\n"
         "input_mode = %s\n"
-        "turn_speed = %u\n",
+        "turn_speed = %u\n"
+        "pace_move = %u\n"
+        "pace_cutin = %u\n"
+        "pace_camera = %u\n"
+        "pace_wait = %u\n",
         renderer, quality, config->internal_resolution,
         config->texture_scale, config->d3d12_full_rate,
         anti_aliasing, config->skip_startup ? "on" : "off",
@@ -975,7 +1069,9 @@ int sr_graphics_config_save(
         config->ui_scale,
         ui_scale_mode,
         input_mode,
-        config->turn_speed) > 0 &&
+        config->turn_speed,
+        config->pace[SR_PACE_MOVE], config->pace[SR_PACE_CUTIN],
+        config->pace[SR_PACE_CAMERA], config->pace[SR_PACE_WAIT]) > 0 &&
          sr_file_commit(file);
     if (fclose(file) != 0) ok = 0;
     if (!ok) {

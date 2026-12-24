@@ -916,7 +916,11 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
         fprintf(f, "    \"cancels\": %u,\n", speed->cancels);
         fprintf(f, "    \"frames_drawn\": %u,\n", g_sr_frame_skip.drawn);
         fprintf(f, "    \"frames_skipped\": %u\n", g_sr_frame_skip.skipped);
-        fputs("  },\n", f);
+        fputs("  },\n  \"pace\": {", f);
+        for (int i = 0; i < SR_PACE_COUNT; i++)
+            fprintf(f, "%s\"%s\": %u", i ? ", " : "", sr_graphics_pace_name(i),
+                    sr_graphics_effective_pace(i));
+        fputs("},\n", f);
     }
 
     /* ui_layout */

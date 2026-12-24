@@ -309,6 +309,8 @@ int main(void) {
     config.ui_scale_mode = SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR;
     config.input_mode = SR_GRAPHICS_INPUT_MOUSE_KEYBOARD;
     config.turn_speed = 4;
+    config.pace[SR_PACE_CUTIN] = 3;
+    config.pace[SR_PACE_WAIT] = 2;
     check_true(
         "save graphics config",
         sr_graphics_config_save(&config, error, sizeof(error)));
@@ -386,7 +388,7 @@ int main(void) {
                 strstr(text, "post_lcd_strength = 0.25") != NULL);
             check_true(
                 "saved v7 header text",
-                strstr(text, "# PSP recomp graphics config v7") != NULL);
+                strstr(text, "# PSP recomp graphics config v8") != NULL);
             check_true(
                 "saved aspect_mode text",
                 strstr(text, "aspect_mode = 16:9") != NULL);
@@ -421,6 +423,10 @@ int main(void) {
                     (uint32_t)roundtrip.ui_scale_mode,
                     SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR);
                 check_u32("roundtrip turn_speed", roundtrip.turn_speed, 4);
+                check_u32("roundtrip pace_move", roundtrip.pace[SR_PACE_MOVE], 1);
+                check_u32("roundtrip pace_cutin", roundtrip.pace[SR_PACE_CUTIN], 3);
+                check_u32("roundtrip pace_camera", roundtrip.pace[SR_PACE_CAMERA], 1);
+                check_u32("roundtrip pace_wait", roundtrip.pace[SR_PACE_WAIT], 2);
                 check_u32(
                     "roundtrip input_mode",
                     (uint32_t)roundtrip.input_mode,
@@ -464,6 +470,8 @@ int main(void) {
         check_u32("v5 default ui_scale_mode", (uint32_t)v5.ui_scale_mode, SR_GRAPHICS_UI_SCALE_AUTO);
         check_u32("v5 default input_mode", (uint32_t)v5.input_mode, SR_GRAPHICS_INPUT_AUTO);
         check_u32("v5 default turn_speed", v5.turn_speed, 1);
+        for (int i = 0; i < SR_PACE_COUNT; i++)
+            check_u32("v5 default pace", v5.pace[i], 1);
 
         SrGraphicsConfig parsed;
         sr_graphics_config_defaults(&parsed);
@@ -504,11 +512,26 @@ int main(void) {
             !sr_graphics_config_parse(&parsed, "input_mode = touch\n", error, sizeof(error)));
         static const char *const bad_speed[] = {
             "turn_speed = 0\n", "turn_speed = 9\n", "turn_speed = 2.5\n", "turn_speed = 16\n",
-            "turn_speed = fast\n", "turn_speed = 2\nturn_speed = 3\n"};
+            "turn_speed = fast\n", "turn_speed = 2\nturn_speed = 3\n",
+            "pace_move = 0\n", "pace_move = 5\n", "pace_wait = 2x\n", "pace_wait = move=2\n",
+            "pace_other = 2\n", "pace_cutin = 2\npace_cutin = 3\n"};
         for (size_t i = 0; i < sizeof(bad_speed) / sizeof(bad_speed[0]); i++)
             check_true(
                 bad_speed[i],
                 !sr_graphics_config_parse(&parsed, bad_speed[i], error, sizeof(error)));
+        {
+            uint32_t pace[SR_PACE_COUNT] = {1, 1, 1, 1};
+            static const char *const bad_pace[] = {
+                "", "0", "5", "22", "move", "move=", "move=5", "move=2,", "speed=2", "move=2;wait=2"};
+            for (size_t i = 0; i < sizeof(bad_pace) / sizeof(bad_pace[0]); i++)
+                check_true(bad_pace[i], !sr_graphics_pace_from_text(bad_pace[i], pace));
+            check_true("bad text changes nothing", pace[0] == 1 && pace[3] == 1);
+            check_true("some groups", sr_graphics_pace_from_text("wait=4,move=2", pace) &&
+                       pace[SR_PACE_MOVE] == 2 && pace[SR_PACE_CUTIN] == 1 &&
+                       pace[SR_PACE_CAMERA] == 1 && pace[SR_PACE_WAIT] == 4);
+            check_true("all groups", sr_graphics_pace_from_text("3", pace) &&
+                       pace[SR_PACE_MOVE] == 3 && pace[SR_PACE_WAIT] == 3);
+        }
         check_true(
             "reject duplicate aspect_mode",
             !sr_graphics_config_parse(

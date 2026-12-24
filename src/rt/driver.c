@@ -285,6 +285,7 @@ static void set_environment(const char *name, const char *value) {
  *   --mouse <file>       deterministic mouse script, see pointer_input.h
  *   --mouse-control <m>  mouse drives the game's cursors: on|off (SR_POINTER)
  *   --turn-speed <n>     enemy turns and unit actions at n times normal speed, 1 to 8 (SR_TURN_SPEED)
+ *   --pace <factors>     shorten parts of an action 1 to 4 times: 3, or move=2,cutin=4,camera=2,wait=3 (SR_PACE)
  *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
@@ -314,7 +315,8 @@ static int take_player_options(
                           strcmp(name, "--ui-layer") == 0 ||
                           strcmp(name, "--mouse") == 0 ||
                           strcmp(name, "--mouse-control") == 0 ||
-                          strcmp(name, "--turn-speed") == 0;
+                          strcmp(name, "--turn-speed") == 0 ||
+                          strcmp(name, "--pace") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -430,6 +432,14 @@ static int take_player_options(
                     return -1;
                 }
                 set_environment("SR_TURN_SPEED", value);
+            } else if (strcmp(name, "--pace") == 0) {
+                uint32_t pace[SR_PACE_COUNT] = {0};
+                if (!sr_graphics_pace_from_text(value, pace)) {
+                    fprintf(stderr, "invalid --pace value '%s' (expected 1 to 4, or move=2,cutin=4,"
+                            "camera=2,wait=3)\n", value);
+                    return -1;
+                }
+                set_environment("SR_PACE", value);
             }
             continue;
         }
