@@ -1,6 +1,8 @@
 #ifndef SR_SDL3VK_IMGUI_VK_H
 #define SR_SDL3VK_IMGUI_VK_H
 
+#include "../save_host.h"
+#include "../save_picker.h"
 #include "../settings_overlay_state.h"
 
 #include <SDL3/SDL.h>
@@ -38,6 +40,8 @@ typedef struct SrVkImguiFrameInfo {
     double last_gpu_ms;
     const char *graphics_config_path;
     const char *input_config_path;
+    const SrSavePicker *save_picker; /* the open slot list, or NULL */
+    const SrSaveView *saves;         /* for the settings panel, or NULL */
 } SrVkImguiFrameInfo;
 
 typedef struct SrVkImguiActions {
@@ -46,6 +50,11 @@ typedef struct SrVkImguiActions {
     int reset_requested;
     int toggle_fullscreen;
     int close_requested;
+    int saves_select;   /* index + 1 */
+    int saves_restore;  /* backup index + 1 */
+    int picker_choose;  /* index + 1 */
+    int picker_answer;  /* 1 yes, 2 no */
+    int picker_cancel;
 } SrVkImguiActions;
 
 typedef struct SrVkImguiStats {
@@ -95,11 +104,8 @@ static inline int sr_vk_imgui_build_frame(
     (void)state;
     (void)info;
     if (actions) {
-        actions->live_changed = 0;
-        actions->save_requested = 0;
-        actions->reset_requested = 0;
-        actions->toggle_fullscreen = 0;
-        actions->close_requested = 0;
+        const SrVkImguiActions none = {0};
+        *actions = none;
     }
     return 0;
 }

@@ -1190,7 +1190,7 @@ static uint32_t h_AtracResetPlayPosition(CpuState *s) {
 static void guest_cstr(uint32_t addr, char *out, int max);
 
 /* sceUtilitySavedata: real persistence on a virtual memory stick (src/rt/savedata.c). */
-uint32_t sr_savedata_execute(uint32_t param);
+#include "savedata.h"
 
 enum {
     DLG_NONE = 0,
@@ -1201,12 +1201,15 @@ enum {
 };
 static int s_dlg_status = 0, s_dlg_tick = 0, s_dlg_kind = DLG_NONE;
 static uint32_t s_dlg_param = 0, s_dlg_result = 0;
+static int s_savedata_asking;   /* the slot list is open and the request has not run yet */
 static int s_osk_current_clear(void);   /* fwd: savedata/msg dialogs take the slot from the OSK */
 static uint32_t h_SavedataInitStart(CpuState *s) {
     s_dlg_param = A0; s_dlg_status = 1; s_dlg_tick = 0;   /* INITIALIZE */
     s_dlg_kind = DLG_SAVEDATA;
     s_osk_current_clear();
-    s_dlg_result = sr_savedata_execute(A0);               /* fill result structs now (PPSSPP IO action) */
+    s_savedata_asking = sr_savedata_dialog_open(A0);
+    s_dlg_result = s_savedata_asking
+        ? 0 : sr_savedata_execute(A0);                    /* fill result structs now (PPSSPP IO action) */
     if (getenv("SR_DLGLOG")) { static int n=0; fprintf(stderr, "** SavedataInitStart #%d **\n", ++n);
         uint32_t p = A0;
         char gn[16], sn[24]; guest_cstr(p+0x3c, gn, sizeof(gn)); guest_cstr(p+0x4c, sn, sizeof(sn));
@@ -1227,7 +1230,8 @@ static uint32_t dlg_get_status(int kind) {
     if (s_dlg_status == 1) {                              /* INITIALIZE -> RUNNING */
         s_dlg_status = 2; s_dlg_tick = 0;
     } else if (s_dlg_status == 2) {                       /* utility-thread completes the op */
-        if (++s_dlg_tick > 3) { s_dlg_status = 3; if (s_dlg_param) MEM_W32(s_dlg_param + 0x1c, s_dlg_result); }
+        int asking = kind == DLG_SAVEDATA && s_savedata_asking;
+        if (!asking && ++s_dlg_tick > 3) { s_dlg_status = 3; if (s_dlg_param) MEM_W32(s_dlg_param + 0x1c, s_dlg_result); }
     } else if (s_dlg_status == 4) {                       /* SHUTDOWN -> NONE */
         s_dlg_status = 0;
     }
@@ -1261,9 +1265,18 @@ static void dlg_finish(uint32_t result) {
     s_dlg_status = 3;
     if (s_dlg_param) MEM_W32(s_dlg_param + 0x1c, result);
 }
+/* The slot list has the pad while it is open; the button that closed it reaches the game only
+ * after it has been let go. */
+static uint32_t s_dialog_buttons;
+static uint32_t h_CtrlButtons(void);
 static uint32_t h_SavedataUpdate(CpuState *s) {
     (void)s;
     if (s_dlg_status == 2) {
+        if (s_savedata_asking) {
+            if (!sr_savedata_dialog_update(h_CtrlButtons(), &s_dlg_result)) return 0;
+            s_savedata_asking = 0;
+            s_dialog_buttons = UINT32_MAX;
+        }
         dlg_finish(s_dlg_result);
         if (getenv("SR_DLGLOG")) fprintf(stderr, "SavedataUpdate: FINISHED result=0x%08x written to 0x%08x\n",
                                          s_dlg_result, s_dlg_param + 0x1c);
@@ -1325,6 +1338,10 @@ static uint32_t dlg_shutdown(int kind) {
 }
 static uint32_t h_SavedataShutdown(CpuState *s) {
     (void)s;
+    if (s_savedata_asking) {
+        s_savedata_asking = 0;
+        sr_savedata_dialog_close();
+    }
     return dlg_shutdown(DLG_SAVEDATA);
 }
 static uint32_t h_MsgDialogShutdown(CpuState *s) {
@@ -1751,7 +1768,16 @@ static int host_path(const char *guest, char *out, int max) {
             strcpy(device, "ms0");
         p = colon + 1;
     }
-    if (host_data_mode()) {
+    /* The Memory Stick sceUtilitySavedata uses is the one the game sees as ms0:, also when
+     * SR_MEMSTICK puts it elsewhere: games look for their save folders themselves. */
+    const char *memstick = getenv("SR_MEMSTICK");
+    int is_memstick = memstick && memstick[0] && _stricmp(device, "ms0") == 0;
+    if (is_memstick) {
+        n = snprintf(out, (size_t)max, "%s", memstick);
+        if (n < 0 || n >= max) return -1;
+        while (n > 1 && (out[n - 1] == '\\' || out[n - 1] == '/')) n--;
+        out[n] = 0;
+    } else if (host_data_mode()) {
         char mapped[sizeof(device)];
         if (_stricmp(device, "ms0") == 0)
             strcpy(mapped, "memstick");
@@ -1759,9 +1785,11 @@ static int host_path(const char *guest, char *out, int max) {
             return -1;
         strcpy(device, mapped);
     }
-    if (n + 1 + (int)strlen(device) >= max) return -1;
-    out[n++] = '/';
-    for (int i = 0; device[i]; i++) out[n++] = device[i];
+    if (!is_memstick) {
+        if (n + 1 + (int)strlen(device) >= max) return -1;
+        out[n++] = '/';
+        for (int i = 0; device[i]; i++) out[n++] = device[i];
+    }
 
     while (*p) {
         while (*p == '/' || *p == '\\') p++;
@@ -3167,9 +3195,11 @@ void sr_ctrl_sample(void) {
             ly = scripted_ly;
         }
     }
-    s_ctrl_ring[s_ctrl_w].btn = sr_pointer_sample(s_present_count, h_CtrlButtons());
-    s_ctrl_ring[s_ctrl_w].lx = lx;
-    s_ctrl_ring[s_ctrl_w].ly = ly;
+    uint32_t buttons = sr_pointer_sample(s_present_count, h_CtrlButtons());
+    s_dialog_buttons &= buttons;
+    s_ctrl_ring[s_ctrl_w].btn = s_savedata_asking ? 0u : buttons & ~s_dialog_buttons;
+    s_ctrl_ring[s_ctrl_w].lx = s_savedata_asking ? 128u : lx;
+    s_ctrl_ring[s_ctrl_w].ly = s_savedata_asking ? 128u : ly;
     sr_speed_vblank(s_ctrl_ring[s_ctrl_w].btn, sr_pointer_press_count());
     s_ctrl_w = (s_ctrl_w + 1) % CTRL_RING;
     if (s_ctrl_w == s_ctrl_r) s_ctrl_r = (s_ctrl_r + 1) % CTRL_RING;  /* drop oldest on overflow */

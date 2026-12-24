@@ -13,21 +13,31 @@
  * AUTOSAVE/SAVE/LISTSAVE write dataBuf plus PARAM.SFO and the icon/pic/snd blobs;
  * LIST enumerates this game's save directories; FILES lists a save's files; SIZES /
  * GETSIZE report a roomy fake memory stick; the DELETE family removes a save directory.
+ *
+ * The LIST modes ask the player for the slot (sr_savedata_dialog_*, save_picker.h) when there is
+ * a window to ask in; unattended runs take the first slot that has a save.
+ *
+ * A save is built in a staging folder and swapped in whole, and the folder's contents before and
+ * after go into the backup ring (save_store.h).
  */
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #include "recomp.h"
 #include "platform.h"
+#include "save_host.h"
+#include "savedata.h"
 #include "savedata_crypto.h"
-#include "settings_path.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 
-/* SceUtilitySavedataParam offsets */
+/* SceUtilitySavedataParam offsets. The request grew with the SDK: the first version ends at 0x5c8,
+ * and what a game keeps behind it is not part of the request (see has_field). */
 enum {
+    SDP_size      = 0x00,
+    SDP_buttonSwap = 0x08,  /* 0: circle confirms, 1: cross does */
     SDP_result    = 0x1c,
     SDP_mode      = 0x30,
     SDP_gameName  = 0x3c,   /* char[13] */
@@ -91,66 +101,11 @@ static void rd_cstr(uint32_t addr, char *out, int max) {
     out[i] = 0;
 }
 
-static int ms_root(char *out, size_t out_size) {
-    const char *r = getenv("SR_MEMSTICK");
-    char error[256];
-    int length;
-
-    if (r && r[0]) {
-        length = snprintf(out, out_size, "%s", r);
-    } else {
-        r = getenv("SR_FSDIR");
-        if (r && r[0]) {
-            size_t root_length = strlen(r);
-            length = snprintf(
-                out, out_size, "%s%sms0", r,
-                root_length &&
-                        r[root_length - 1u] != '/' &&
-                        r[root_length - 1u] != '\\'
-                    ? "/" : "");
-        } else if (sr_data_dir()) {
-            /* The player's data folder keeps the memory stick in memstick/. */
-            if (sr_data_path(
-                    "memstick", out, out_size, error, sizeof(error))) {
-                return 1;
-            }
-            fprintf(stderr, "savedata: %s\n", error);
-            return 0;
-        } else if (sr_data_path(
-                       "ms0", out, out_size,
-                       error, sizeof(error))) {
-            return 1;
-        } else {
-            fprintf(stderr, "savedata: %s\n", error);
-            return 0;
-        }
-    }
-    if (length < 0 || (size_t)length >= out_size) {
-        fprintf(stderr, "savedata: memory stick path is too long\n");
-        return 0;
-    }
-    return 1;
-}
-
-static void mkdirs(const char *path) {
-    char tmp[SR_PATH_MAX];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/' || *p == '\\') {
-            char separator = *p;
-            *p = 0;
-            _mkdir(tmp);
-            *p = separator;
-        }
-    }
-    _mkdir(tmp);
-}
-
 /* ms0/PSP/SAVEDATA/<gameName><saveName> */
 static int save_dir(char *out, int cap, const char *game, const char *save) {
     char root[SR_PATH_MAX];
     int length;
-    if (!ms_root(root, sizeof(root))) return 0;
+    if (!sr_save_host_memstick(root, sizeof(root))) return 0;
     length = snprintf(
         out, (size_t)cap, "%s/PSP/SAVEDATA/%s%s",
         root, game, save);
@@ -163,8 +118,31 @@ static int save_dir(char *out, int cap, const char *game, const char *save) {
 
 static int sdlog(void) { static int v = -1; if (v < 0) v = getenv("SR_DLGLOG") ? 1 : 0; return v; }
 
+/* CRC-32 as zlib computes it: lets a test compare what was saved and loaded without the data. */
+static uint32_t log_crc(uint32_t address, uint32_t size) {
+    uint32_t crc = UINT32_MAX;
+    for (uint32_t i = 0; i < size; i++) {
+        crc ^= MEM_R8(address + i);
+        for (int bit = 0; bit < 8; bit++) crc = crc >> 1 ^ (crc & 1u ? 0xedb88320u : 0u);
+    }
+    return ~crc;
+}
+
+/* Whether the request is new enough to have the four-byte (or longer) field at offset. PPSSPP copies
+ * only `size` bytes of the request and reads the rest as zero. */
+static int has_field(uint32_t param, uint32_t offset, uint32_t length) {
+    uint32_t size = MEM_R32(param + SDP_size);
+    return size >= length && offset <= size - length;
+}
+
+static uint32_t late_field(uint32_t param, uint32_t offset) {
+    return has_field(param, offset, 4) ? MEM_R32(param + offset) : 0;
+}
+
 static int savedata_key(uint32_t param, uint8_t key[16]) {
     int nonzero = 0;
+    memset(key, 0, 16);
+    if (!has_field(param, SDP_key, 16)) return 0;
     for (uint32_t i = 0; i < 16; i++) {
         key[i] = MEM_R8(param + SDP_key + i);
         nonzero |= key[i] != 0;
@@ -172,8 +150,25 @@ static int savedata_key(uint32_t param, uint8_t key[16]) {
     return nonzero;
 }
 
+/* Older builds of this runtime took the key from behind a first-version request, so what the game
+ * keeps there went into the encryption. SR_SAVE_LEGACY_KEY is that text, to load those saves; the
+ * next save of the slot writes it the way a PSP does. */
+static int legacy_key(uint32_t param, uint8_t key[16]) {
+#ifdef SR_SAVE_LEGACY_KEY
+    static const char kLegacy[] = SR_SAVE_LEGACY_KEY;
+    if (has_field(param, SDP_key, 16)) return 0;
+    memset(key, 0, 16);
+    memcpy(key, kLegacy, sizeof(kLegacy) - 1u < 16u ? sizeof(kLegacy) - 1u : 16u);
+    return 1;
+#else
+    (void)param;
+    (void)key;
+    return 0;
+#endif
+}
+
 static int savedata_crypto_mode(uint32_t param, int has_key) {
-    uint32_t version = MEM_R32(param + SDP_secureVersion);
+    uint32_t version = late_field(param, SDP_secureVersion);
     if (version == 1) return 1;
     if (version == 2) return 3;
     if (version == 3) return g_sdk_version > 0x0206ffffu ? 5 : 1;
@@ -186,16 +181,17 @@ static int write_file(const char *dir, const char *name, const uint8_t *data, ui
     snprintf(path, sizeof(path), "%s/%s", dir, name);
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
-    int ok = !n || fwrite(data, 1, n, f) == n;
-    fclose(f);
+    int ok = (!n || fwrite(data, 1, n, f) == n) && sr_file_commit(f);
+    if (fclose(f) != 0) ok = 0;
     return ok;
 }
 
 /* Write a guest FileData blob (icon0/icon1/pic1/snd0) if present. */
-static void write_filedata(const char *dir, const char *name, uint32_t fd) {
+static int write_filedata(const char *dir, const char *name, uint32_t fd) {
     uint32_t buf = MEM_R32(fd + 0), size = MEM_R32(fd + 8);
     if (buf && size && size < 0x400000)
-        write_file(dir, name, (const uint8_t *)SR_HOST(buf), size);
+        return write_file(dir, name, (const uint8_t *)SR_HOST(buf), size);
+    return 1;
 }
 
 /* ---- minimal PARAM.SFO writer (PSF v1.1) -------------------------------------------------- */
@@ -293,120 +289,72 @@ static void wr_guest_bytes(uint32_t addr, const uint8_t *v, uint32_t len, uint32
     for (uint32_t i = len; i < cap; i++) MEM_W8(addr + i, 0);
 }
 
-static void load_sfo_param(uint32_t param, const char *dir) {
+static uint8_t *read_sfo(const char *dir, size_t *size) {
     char path[SR_PATH_MAX];
     snprintf(path, sizeof(path), "%s/PARAM.SFO", dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    if (n <= 20 || n > (1 << 20)) { fclose(f); return; }
-    uint8_t *b = (uint8_t *)malloc((size_t)n);
-    if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); fclose(f); return; }
-    fclose(f);
-    if (memcmp(b, "\0PSF", 4) != 0) { free(b); return; }
-    uint32_t keyStart, dataStart, cnt;
-    memcpy(&keyStart, b + 8, 4); memcpy(&dataStart, b + 12, 4); memcpy(&cnt, b + 16, 4);
-    for (uint32_t i = 0; i < cnt && 20 + 16 * (i + 1) <= (uint32_t)n; i++) {
-        const uint8_t *ix = b + 20 + 16 * i;
-        uint16_t keyOff, fmt; uint32_t len, dataOff;
-        memcpy(&keyOff, ix + 0, 2); memcpy(&fmt, ix + 2, 2);
-        memcpy(&len, ix + 4, 4); memcpy(&dataOff, ix + 12, 4);
-        if (keyStart + keyOff >= (uint32_t)n || dataStart + dataOff + len > (uint32_t)n) continue;
-        const char *key = (const char *)b + keyStart + keyOff;
-        const uint8_t *val = b + dataStart + dataOff;
-        if (fmt == 0x0204 && !strcmp(key, "TITLE"))
-            wr_guest_bytes(param + SDP_sfoTitle, val, len, 128);
-        else if (fmt == 0x0204 && !strcmp(key, "SAVEDATA_TITLE"))
-            wr_guest_bytes(param + SDP_sfoSaveTitle, val, len, 128);
-        else if (fmt == 0x0204 && !strcmp(key, "SAVEDATA_DETAIL"))
-            wr_guest_bytes(param + SDP_sfoDetail, val, len, 1024);
-        else if (fmt == 0x0404 && len >= 4 && !strcmp(key, "PARENTAL_LEVEL")) {
-            uint32_t pl; memcpy(&pl, val, 4);
-            MEM_W32(param + SDP_sfoParental, pl);
-        }
+    return sr_save_read_file(path, 1u << 20, size);
+}
+
+static void load_sfo_param(uint32_t param, const char *dir) {
+    size_t size = 0;
+    const uint8_t *value;
+    uint32_t length;
+    uint8_t *sfo = read_sfo(dir, &size);
+    if (!sfo) return;
+    if (sr_sfo_find(sfo, size, "TITLE", &value, &length))
+        wr_guest_bytes(param + SDP_sfoTitle, value, length, 128);
+    if (sr_sfo_find(sfo, size, "SAVEDATA_TITLE", &value, &length))
+        wr_guest_bytes(param + SDP_sfoSaveTitle, value, length, 128);
+    if (sr_sfo_find(sfo, size, "SAVEDATA_DETAIL", &value, &length))
+        wr_guest_bytes(param + SDP_sfoDetail, value, length, 1024);
+    if (sr_sfo_find(sfo, size, "PARENTAL_LEVEL", &value, &length) && length >= 4) {
+        uint32_t parental;
+        memcpy(&parental, value, 4);
+        MEM_W32(param + SDP_sfoParental, parental);
     }
-    free(b);
+    free(sfo);
 }
 
 static int load_sfo_crypto(
     const char *dir, const char *file_name,
     uint8_t expected_hash[16], int *has_hash) {
-    *has_hash = 0;
-    char path[SR_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/PARAM.SFO", dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END);
-    long length = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (length <= 20 || length > (1 << 20)) {
-        fclose(f);
-        return 0;
-    }
-    uint8_t *buffer = (uint8_t *)malloc((size_t)length);
-    if (!buffer || fread(buffer, 1, (size_t)length, f) != (size_t)length) {
-        free(buffer);
-        fclose(f);
-        return 0;
-    }
-    fclose(f);
-    if (memcmp(buffer, "\0PSF", 4) != 0) {
-        free(buffer);
-        return 0;
-    }
-    uint32_t key_start, data_start, count;
-    memcpy(&key_start, buffer + 8, 4);
-    memcpy(&data_start, buffer + 12, 4);
-    memcpy(&count, buffer + 16, 4);
+    size_t size = 0;
+    const uint8_t *value;
+    uint32_t length;
     int crypto_mode = 0;
-    for (uint32_t i = 0; i < count && 20 + 16 * (i + 1) <= (uint32_t)length; i++) {
-        const uint8_t *index = buffer + 20 + 16 * i;
-        uint16_t key_offset;
-        uint32_t value_length, data_offset;
-        memcpy(&key_offset, index, 2);
-        memcpy(&value_length, index + 4, 4);
-        memcpy(&data_offset, index + 12, 4);
-        if (key_start >= (uint32_t)length ||
-            key_offset >= (uint32_t)length - key_start ||
-            data_start > (uint32_t)length ||
-            data_offset > (uint32_t)length - data_start ||
-            value_length > (uint32_t)length - data_start - data_offset) {
-            continue;
+    *has_hash = 0;
+    uint8_t *sfo = read_sfo(dir, &size);
+    if (!sfo) return 0;
+    if (sr_sfo_find(sfo, size, "SAVEDATA_PARAMS", &value, &length) && length >= 1) {
+        switch (value[0]) {
+            case 0x01: crypto_mode = 1; break;
+            case 0x21: crypto_mode = 3; break;
+            case 0x41: crypto_mode = 5; break;
+            default: break;
         }
-        const char *key = (const char *)buffer + key_start + key_offset;
-        size_t key_capacity = (size_t)length - key_start - key_offset;
-        if (!memchr(key, 0, key_capacity)) continue;
-        const uint8_t *value = buffer + data_start + data_offset;
-        if (!strcmp(key, "SAVEDATA_PARAMS") && value_length >= 1) {
-            switch (value[0]) {
-                case 0x01: crypto_mode = 1; break;
-                case 0x21: crypto_mode = 3; break;
-                case 0x41: crypto_mode = 5; break;
-                default: break;
-            }
-        } else if (!strcmp(key, "SAVEDATA_FILE_LIST")) {
-            uint32_t entries = value_length / 32u;
-            for (uint32_t entry = 0; entry < entries; entry++) {
-                const uint8_t *item = value + entry * 32u;
-                if (strncmp((const char *)item, file_name, 13) == 0) {
-                    memcpy(expected_hash, item + 13, 16);
-                    *has_hash = 1;
-                    break;
-                }
+    }
+    if (sr_sfo_find(sfo, size, "SAVEDATA_FILE_LIST", &value, &length)) {
+        for (uint32_t entry = 0; entry < length / 32u; entry++) {
+            const uint8_t *item = value + entry * 32u;
+            if (strncmp((const char *)item, file_name, 13) == 0) {
+                memcpy(expected_hash, item + 13, 16);
+                *has_hash = 1;
+                break;
             }
         }
     }
-    free(buffer);
+    free(sfo);
     return crypto_mode;
 }
 
 /* ---- modes -------------------------------------------------------------------------------- */
 
-static uint32_t do_save(
-    uint32_t param, const char *game, const char *save, int secure) {
-    char dir[SR_PATH_MAX], fileName[16], title[129], saveTitle[129], detail[1025], saveDir[64];
-    if (!save_dir(dir, sizeof(dir), game, save)) return ERR_SAVE_PARAM;
-    mkdirs(dir);
+#define ERR_SAVE_NO_MS 0x80110381u   /* couldn't write */
+
+/* Writes the request's files into dir, which holds a copy of the save so far. */
+static uint32_t write_save(
+    uint32_t param, const char *dir, const char *saveDir, int secure) {
+    char fileName[16], title[129], saveTitle[129], detail[1025];
     rd_cstr(param + SDP_fileName, fileName, sizeof(fileName));
     uint32_t dataBuf = MEM_R32(param + SDP_dataBuf);
     uint32_t dataSize = MEM_R32(param + SDP_dataSize);
@@ -435,25 +383,66 @@ static uint32_t do_save(
         }
         int wrote = write_file(dir, fileName, file_data, file_size);
         free(encrypted);
-        if (!wrote)
-            return 0x80110381u;   /* SAVE_NO_MS: couldn't write */
+        if (!wrote) return ERR_SAVE_NO_MS;
     }
     rd_cstr(param + SDP_sfoTitle, title, sizeof(title));
     rd_cstr(param + SDP_sfoSaveTitle, saveTitle, sizeof(saveTitle));
     rd_cstr(param + SDP_sfoDetail, detail, sizeof(detail));
-    snprintf(saveDir, sizeof(saveDir), "%s%s", game, save);
     if (!sfo_write(
             dir, title, saveTitle, detail, saveDir,
             MEM_R8(param + SDP_sfoParental), fileName,
-            crypto_mode, file_hash)) {
-        return 0x80110381u;
-    }
-    write_filedata(dir, "ICON0.PNG", param + SDP_icon0);
-    write_filedata(dir, "ICON1.PMF", param + SDP_icon1);
-    write_filedata(dir, "PIC1.PNG", param + SDP_pic1);
-    write_filedata(dir, "SND0.AT3", param + SDP_snd0);
-    if (sdlog()) fprintf(stderr, "savedata: SAVE %s/%s (%u bytes)\n", dir, fileName, dataSize);
+            crypto_mode, file_hash) ||
+        !write_filedata(dir, "ICON0.PNG", param + SDP_icon0) ||
+        !write_filedata(dir, "ICON1.PMF", param + SDP_icon1) ||
+        !write_filedata(dir, "PIC1.PNG", param + SDP_pic1) ||
+        !write_filedata(dir, "SND0.AT3", param + SDP_snd0))
+        return ERR_SAVE_NO_MS;
     return 0;
+}
+
+/* A missing backup is worth a message, never a failed save. */
+static void back_up(const SrSaveStore *store, const char *folder) {
+    if (!sr_save_store_backup(store, folder))
+        fprintf(stderr, "savedata: no backup of %s\n", folder);
+}
+
+static int save_folder(char *out, size_t size, const char *game, const char *save) {
+    int length = snprintf(out, size, "%s%s", game, save);
+    return length > 0 && (size_t)length < size && sr_save_folder_valid(out);
+}
+
+static uint32_t do_save(
+    uint32_t param, const char *game, const char *save, int secure) {
+    char stage[SR_PATH_MAX], folder[SR_SAVE_FOLDER_MAX];
+    SrSaveStore store;
+    if (!save_folder(folder, sizeof(folder), game, save) || !sr_save_host_store(&store))
+        return ERR_SAVE_PARAM;
+    back_up(&store, folder);
+    if (!sr_save_store_begin(&store, folder, stage, sizeof(stage))) return ERR_SAVE_NO_MS;
+    uint32_t result = write_save(param, stage, folder, secure);
+    if (result == 0 && !sr_save_store_commit(&store, folder)) result = ERR_SAVE_NO_MS;
+    if (result != 0) {
+        sr_save_store_abort(&store, folder);
+        fprintf(stderr, "savedata: %s was not saved (0x%08x)\n", folder, result);
+        return result;
+    }
+    back_up(&store, folder);
+    sr_save_host_changed();
+    wr_fixed(param + SDP_saveName, save, 20);   /* the slot the save went to (PPSSPP) */
+    if (sdlog())
+        fprintf(stderr, "savedata: SAVE %s/%s (%u bytes, crc %08x)\n",
+                store.savedata, folder, MEM_R32(param + SDP_dataSize),
+                log_crc(MEM_R32(param + SDP_dataBuf), MEM_R32(param + SDP_dataSize)));
+    return 0;
+}
+
+/* Keeps a save the game is about to delete. */
+static void back_up_before_delete(const char *game, const char *save) {
+    char folder[SR_SAVE_FOLDER_MAX];
+    SrSaveStore store;
+    if (save_folder(folder, sizeof(folder), game, save) && sr_save_host_store(&store))
+        back_up(&store, folder);
+    sr_save_host_changed();
 }
 
 static int dir_exists(const char *dir) {
@@ -506,6 +495,10 @@ static uint32_t do_load(
         }
         uint32_t host_capacity = ((uint32_t)n + 15u) & ~15u;
         uint8_t *host_data = (uint8_t *)calloc(1, host_capacity ? host_capacity : 1);
+        if (!host_data) {
+            fclose(f);
+            return ERR_LOAD_BROKEN;
+        }
         size_t rd = fread(host_data, 1, (size_t)n, f);
         fclose(f);
         if (rd != (size_t)n) {
@@ -521,6 +514,7 @@ static uint32_t do_load(
                 dir, fileName, expected_hash, &has_hash);
             if (crypto_mode) {
                 int has_key = savedata_key(param, key);
+                if (crypto_mode > 1 && !has_key) has_key = legacy_key(param, key);
                 if (crypto_mode > 1 && !has_key) {
                     free(host_data);
                     return ERR_LOAD_BROKEN;
@@ -542,13 +536,9 @@ static uint32_t do_load(
         memcpy(SR_HOST(dataBuf), host_data, loaded_size);
         free(host_data);
         MEM_W32(param + SDP_dataSize, loaded_size);
-        if (sdlog()) {
-            const uint8_t *p = (const uint8_t *)SR_HOST(dataBuf);
-            fprintf(stderr, "savedata: LOAD %s (%u bytes) -> buf=0x%08x cap=%u first=%02x%02x%02x%02x\n",
-                    path, loaded_size, dataBuf, cap,
-                    loaded_size > 0 ? p[0] : 0, loaded_size > 1 ? p[1] : 0,
-                    loaded_size > 2 ? p[2] : 0, loaded_size > 3 ? p[3] : 0);
-        }
+        if (sdlog())
+            fprintf(stderr, "savedata: LOAD %s (%u bytes, crc %08x) -> buf=0x%08x cap=%u\n",
+                    path, loaded_size, log_crc(dataBuf, loaded_size), dataBuf, cap);
         if (legacy_plaintext && getenv("SR_SAVEDATA_MIGRATE")) {
             /* Files produced before secure savedata support were plaintext. Re-save only
              * behind an explicit migration request, using the game's live key. */
@@ -578,6 +568,7 @@ static uint32_t do_load(
 static uint32_t do_delete(const char *game, const char *save) {
     char dir[SR_PATH_MAX], path[SR_PATH_MAX];
     if (!save_dir(dir, sizeof(dir), game, save)) return ERR_SAVE_PARAM;
+    back_up_before_delete(game, save);
     struct _finddata_t data;
     snprintf(path, sizeof(path), "%s/*", dir);
     intptr_t find = _findfirst(path, &data);
@@ -599,6 +590,7 @@ static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
     if (!save_dir(dir, sizeof(dir), game, save)) return ERR_SAVE_PARAM;
     rd_cstr(param + SDP_fileName, fileName, sizeof(fileName));
     if (!fileName[0]) return ERR_RW_NO_DATA;
+    back_up_before_delete(game, save);
     snprintf(path, sizeof(path), "%s/%s", dir, fileName);
     if (sdlog()) fprintf(stderr, "savedata: ERASE %s\n", path);
     return remove(path) == 0 ? 0 : ERR_RW_NO_DATA;
@@ -606,13 +598,13 @@ static uint32_t do_erase(uint32_t param, const char *game, const char *save) {
 
 /* LIST (11): fill idList with this game's save directories. */
 static uint32_t do_list(uint32_t param, const char *game) {
-    uint32_t idList = MEM_R32(param + SDP_idList);
+    uint32_t idList = late_field(param, SDP_idList);
     if (!idList) return 0;
     uint32_t maxCount = MEM_R32(idList + 0);
     uint32_t entries = MEM_R32(idList + 8);
     uint32_t count = 0;
     char pattern[SR_PATH_MAX], root[SR_PATH_MAX];
-    if (!ms_root(root, sizeof(root))) return ERR_SAVE_PARAM;
+    if (!sr_save_host_memstick(root, sizeof(root))) return ERR_SAVE_PARAM;
     snprintf(
         pattern, sizeof(pattern), "%s/PSP/SAVEDATA/%s*",
         root, game);
@@ -648,7 +640,7 @@ static int is_system_file(const char *n) {
 
 /* FILES (12): list the files inside one save directory. */
 static uint32_t do_files(uint32_t param, const char *game, const char *save) {
-    uint32_t fl = MEM_R32(param + SDP_fileList);
+    uint32_t fl = late_field(param, SDP_fileList);
     if (!fl) return 0;
     uint32_t maxSec = MEM_R32(fl + 0), maxNorm = MEM_R32(fl + 4), maxSys = MEM_R32(fl + 8);
     uint32_t pSec = MEM_R32(fl + 24), pNorm = MEM_R32(fl + 28), pSys = MEM_R32(fl + 32);
@@ -692,7 +684,7 @@ static uint32_t do_files(uint32_t param, const char *game, const char *save) {
 }
 
 static uint32_t do_sizes(uint32_t param, const char *game) {
-    uint32_t msFree = MEM_R32(param + SDP_msFree);
+    uint32_t msFree = late_field(param, SDP_msFree);
     if (msFree) {
         MEM_W32(msFree + 0, CLUSTER);
         MEM_W32(msFree + 4, FREE_CLUSTERS);
@@ -700,7 +692,7 @@ static uint32_t do_sizes(uint32_t param, const char *game) {
         wr_fixed(msFree + 12, "512 MB", 8);
     }
     int sizes_no_data = 0;
-    uint32_t msData = MEM_R32(param + SDP_msData);
+    uint32_t msData = late_field(param, SDP_msData);
     if (msData) {
         /* info block at +36: used clusters/KB of the named save (0 if absent) */
         char game2[16], save2[24], dir[SR_PATH_MAX], pattern[SR_PATH_MAX];
@@ -744,7 +736,7 @@ static uint32_t do_sizes(uint32_t param, const char *game) {
             sizes_no_data = 1;
         }
     }
-    uint32_t ud = MEM_R32(param + SDP_usedData);
+    uint32_t ud = late_field(param, SDP_usedData);
     if (ud) {
         uint32_t total = CLUSTER + CLUSTER;                 /* directory record + SFO */
         if (MEM_R8(param + SDP_fileName) != 0) {
@@ -765,7 +757,7 @@ static uint32_t do_sizes(uint32_t param, const char *game) {
 
 /* GETSIZE (22): free/needed space for the sizeInfo block. */
 static uint32_t do_getsize(uint32_t param) {
-    uint32_t si = MEM_R32(param + SDP_sizeInfo);
+    uint32_t si = late_field(param, SDP_sizeInfo);
     if (!si) return 0;
     uint32_t nSec = MEM_R32(si + 0), nNorm = MEM_R32(si + 4);
     uint32_t pSec = MEM_R32(si + 8), pNorm = MEM_R32(si + 12);
@@ -822,7 +814,7 @@ static int resolve_save(
         /* no list (or none existed): first existing dir matching <game>* */
         char pattern[SR_PATH_MAX], root[SR_PATH_MAX];
         struct _finddata_t data;
-        if (!ms_root(root, sizeof(root))) return 0;
+        if (!sr_save_host_memstick(root, sizeof(root))) return 0;
         snprintf(
             pattern, sizeof(pattern), "%s/PSP/SAVEDATA/%s*",
             root, game);
@@ -843,13 +835,8 @@ static int resolve_save(
     return 1;
 }
 
-uint32_t sr_savedata_execute(uint32_t param) {
-    if (!param) return 0;
+static uint32_t execute(uint32_t param, const char *game, const char *save) {
     uint32_t mode = MEM_R32(param + SDP_mode);
-    char game[16], save[24];
-    rd_cstr(param + SDP_gameName, game, 14);
-    if (!resolve_save(param, mode, game, save, 21))
-        return ERR_SAVE_PARAM;
     if (sdlog()) fprintf(stderr, "savedata: mode=%u game='%s' save='%s'\n", mode, game, save);
     switch (mode) {
         case SD_AUTOSAVE: case SD_SAVE: case SD_LISTSAVE:
@@ -900,4 +887,131 @@ uint32_t sr_savedata_execute(uint32_t param) {
             if (sdlog()) fprintf(stderr, "savedata: UNHANDLED mode=%u\n", mode);
             return 0;
     }
+}
+
+uint32_t sr_savedata_execute(uint32_t param) {
+    if (!param) return 0;
+    char game[16], save[24];
+    rd_cstr(param + SDP_gameName, game, 14);
+    if (!resolve_save(param, MEM_R32(param + SDP_mode), game, save, 21))
+        return ERR_SAVE_PARAM;
+    return execute(param, game, save);
+}
+
+/* ---- the slot list ------------------------------------------------------------------------ */
+
+#define DIALOG_CANCELLED 1u          /* SCE_UTILITY_DIALOG_RESULT_CANCEL */
+
+static SrSavePicker s_picker;
+static uint32_t s_picker_param;
+
+/* SR_SAVE_DIALOG=1 asks in unattended runs too, 0 never asks. */
+static int dialog_wanted(void) {
+    const char *value = getenv("SR_SAVE_DIALOG");
+    if (value && value[0]) return strcmp(value, "0") != 0;
+    return gui_on() && !getenv("SR_NO_DIALOGS");
+}
+
+int sr_savedata_dialog_open(uint32_t param) {
+    char game[16], folder[SR_SAVE_FOLDER_MAX], wanted[24];
+    SrSaveStore store;
+    int focus = -1;
+    if (!param || !dialog_wanted()) return 0;
+    uint32_t mode = MEM_R32(param + SDP_mode), list = MEM_R32(param + SDP_saveNameList);
+    if ((mode != SD_LISTLOAD && mode != SD_LISTSAVE && mode != SD_LISTDELETE) || !list ||
+        !sr_save_host_store(&store))
+        return 0;
+    rd_cstr(param + SDP_gameName, game, 14);
+    rd_cstr(param + SDP_saveName, wanted, 21);
+    memset(&s_picker, 0, sizeof(s_picker));
+    for (uint32_t i = 0; i < SR_SAVE_PICKER_MAX; i++) {
+        SrSavePickerEntry *entry = &s_picker.entries[s_picker.count];
+        SrSaveInfo info;
+        rd_cstr(list + i * 20u, entry->name, 21);
+        if (!entry->name[0]) break;
+        if (!strcmp(entry->name, "<>") ||
+            !save_folder(folder, sizeof(folder), game, entry->name)) {
+            entry->name[0] = 0;
+            continue;
+        }
+        if (sr_save_store_info(&store, folder, &info)) {
+            entry->exists = 1;
+            entry->modified = info.modified;
+            snprintf(entry->title, sizeof(entry->title), "%s", info.title);
+            snprintf(entry->detail, sizeof(entry->detail), "%s", info.detail);
+        }
+        if (mode == SD_LISTSAVE && !strcmp(entry->name, wanted)) focus = s_picker.count;
+        s_picker.count++;
+    }
+    if (!s_picker.count) return 0;
+    s_picker_param = param;
+    sr_save_picker_open(
+        &s_picker,
+        mode == SD_LISTSAVE ? SR_SAVE_PICKER_SAVE
+                            : mode == SD_LISTDELETE ? SR_SAVE_PICKER_DELETE : SR_SAVE_PICKER_LOAD,
+        MEM_R32(param + SDP_buttonSwap) == 1, focus);
+    if (sdlog())
+        fprintf(stderr, "savedata: asking for a slot: %d listed, on '%s'\n",
+                s_picker.count, s_picker.entries[s_picker.cursor].name);
+    return 1;
+}
+
+const SrSavePicker *sr_savedata_dialog(void) {
+    return sr_save_picker_is_open(&s_picker) ? &s_picker : NULL;
+}
+void sr_savedata_dialog_choose(int index) { sr_save_picker_choose(&s_picker, index); }
+void sr_savedata_dialog_answer(int yes) { sr_save_picker_answer(&s_picker, yes); }
+void sr_savedata_dialog_cancel(void) { sr_save_picker_cancel(&s_picker); }
+
+void sr_savedata_dialog_close(void) { s_picker.state = SR_SAVE_PICKER_CLOSED; }
+
+/* A front-end that cannot draw the list asks about one slot after the other. */
+static void ask_with_messages(void) {
+    int saving = s_picker.kind == SR_SAVE_PICKER_SAVE;
+    int asked = 0;
+    for (int i = 0; i < s_picker.count; i++) {
+        int index = (s_picker.cursor + i) % s_picker.count;
+        const SrSavePickerEntry *entry = &s_picker.entries[index];
+        char text[1024], date[32];
+        if (!sr_save_picker_can_choose(&s_picker, index)) continue;
+        asked = 1;
+        sr_save_host_date(entry->modified, date, sizeof(date));
+        snprintf(text, sizeof(text), "%s slot %s?\n\n%s\n%s\n%s\n\nNo shows the next slot.",
+                 saving ? (entry->exists ? "Overwrite" : "Save to")
+                        : s_picker.kind == SR_SAVE_PICKER_DELETE ? "Delete" : "Load",
+                 entry->name, entry->exists ? entry->title : "(empty)",
+                 entry->exists ? entry->detail : "", entry->exists ? date : "");
+        int answer = gui_message(text, 1, 1, 0);
+        if (answer == 1) {
+            sr_save_picker_choose(&s_picker, index);
+            sr_save_picker_answer(&s_picker, 1);
+            return;
+        }
+        if (answer == 3) break;
+    }
+    if (!asked) (void)gui_message("There are no saved games.", 0, 0, 0);
+    sr_save_picker_cancel(&s_picker);
+}
+
+int sr_savedata_dialog_update(uint32_t buttons, uint32_t *result) {
+    if (gui_draws_save_dialog())
+        sr_save_picker_input(&s_picker, buttons);
+    else
+        ask_with_messages();
+    if (sr_save_picker_is_open(&s_picker)) return 0;
+    if (s_picker.state == SR_SAVE_PICKER_CHOSEN) {
+        char game[16];
+        rd_cstr(s_picker_param + SDP_gameName, game, 14);
+        *result = execute(s_picker_param, game, s_picker.entries[s_picker.cursor].name);
+    } else {
+        *result = s_picker.kind != SR_SAVE_PICKER_SAVE && sr_save_picker_newest(&s_picker) < 0
+            ? (s_picker.kind == SR_SAVE_PICKER_LOAD ? ERR_LOAD_NO_DATA : ERR_DELETE_NO_DATA)
+            : DIALOG_CANCELLED;
+    }
+    if (sdlog())
+        fprintf(stderr, "savedata: slot dialog closed: '%s', result=0x%08x\n",
+                s_picker.state == SR_SAVE_PICKER_CHOSEN
+                    ? s_picker.entries[s_picker.cursor].name : "", *result);
+    sr_savedata_dialog_close();
+    return 1;
 }

@@ -208,141 +208,47 @@ int combo_to_renderer(int idx) {
     }
 }
 
-}  // namespace
-
-extern "C" {
-
-int sr_vk_imgui_init(const SrVkImguiInitInfo *info) {
-    if (g_state.initialized) return 1;
-    if (!info || !info->window || !info->instance || !info->physical_device ||
-        !info->device || !info->queue || !info->swap_images ||
-        info->swap_image_count < 2 || info->swap_image_count > kMaxSwapImages) {
-        fprintf(
-            stderr,
-            "sdl3vk: imgui init skipped (invalid device or swapchain count %u)\n",
-            info ? info->swap_image_count : 0u);
-        return 0;
-    }
-
-    g_state.device = info->device;
-    memset(&g_state.stats, 0, sizeof(g_state.stats));
-
-    if (!create_render_pass(info->swap_format) ||
-        !create_swap_views(
-            info->swap_format, info->swap_extent,
-            info->swap_images, info->swap_image_count)) {
-        sr_vk_imgui_shutdown();
-        return 0;
-    }
-
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    g_state.context_created = true;
-
-    ImGuiIO &io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    apply_tactical_theme();
-
-    if (!ImGui_ImplSDL3_InitForVulkan(info->window)) {
-        fprintf(stderr, "sdl3vk: ImGui_ImplSDL3_InitForVulkan failed\n");
-        sr_vk_imgui_shutdown();
-        return 0;
-    }
-    g_state.sdl3_initialized = true;
-    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
-
-    ImGui_ImplVulkan_InitInfo vk_info = {};
-    vk_info.ApiVersion = VK_API_VERSION_1_1;
-    vk_info.Instance = info->instance;
-    vk_info.PhysicalDevice = info->physical_device;
-    vk_info.Device = info->device;
-    vk_info.QueueFamily = info->queue_family;
-    vk_info.Queue = info->queue;
-    vk_info.PipelineCache = info->pipeline_cache;
-    vk_info.RenderPass = g_state.render_pass;
-    vk_info.MinImageCount = 2;
-    vk_info.ImageCount = info->swap_image_count;
-    vk_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    vk_info.DescriptorPoolSize = 16;
-    vk_info.CheckVkResultFn = check_vk_result;
-
-    if (!ImGui_ImplVulkan_Init(&vk_info)) {
-        fprintf(stderr, "sdl3vk: ImGui_ImplVulkan_Init failed\n");
-        sr_vk_imgui_shutdown();
-        return 0;
-    }
-    g_state.vulkan_initialized = true;
-    g_state.initialized = true;
-    fprintf(
-        stderr, "sdl3vk: Dear ImGui %s overlay initialized (%u swap images)\n",
-        IMGUI_VERSION, info->swap_image_count);
-    return 1;
-}
-
-int sr_vk_imgui_is_initialized(void) {
-    return g_state.initialized ? 1 : 0;
-}
-
-void sr_vk_imgui_process_event(const SDL_Event *event) {
-    if (!g_state.initialized || !event) return;
-    ImGui_ImplSDL3_ProcessEvent(event);
-}
-
-int sr_vk_imgui_want_capture_keyboard(void) {
-    if (!g_state.initialized) return 0;
-    return ImGui::GetIO().WantCaptureKeyboard ? 1 : 0;
-}
-
-int sr_vk_imgui_want_capture_mouse(void) {
-    if (!g_state.initialized) return 0;
-    return ImGui::GetIO().WantCaptureMouse ? 1 : 0;
-}
-
-void sr_vk_imgui_release_swapchain(void) {
-    if (!g_state.device) return;
-    destroy_swap_views();
-}
-
-int sr_vk_imgui_rebuild_swapchain(
-    VkFormat swap_format, VkExtent2D swap_extent,
-    const VkImage *swap_images, uint32_t swap_image_count) {
-    if (!g_state.initialized) return 1;
-    destroy_swap_views();
-    if (swap_image_count < 2 || swap_image_count > kMaxSwapImages) {
-        fprintf(
-            stderr, "sdl3vk: imgui rebuild skipped (invalid image count %u)\n",
-            swap_image_count);
-        return 0;
-    }
-    if (swap_format != g_state.swap_format) {
-        if (g_state.render_pass) {
-            vkDestroyRenderPass(g_state.device, g_state.render_pass, nullptr);
-            g_state.render_pass = VK_NULL_HANDLE;
+// The backup ring of each save folder, newest first.
+void build_saves(const SrSaveView &view, SrVkImguiActions *actions) {
+    char date[32];
+    if (view.count == 0) ImGui::TextDisabled("No saves yet.");
+    for (int i = 0; i < view.count; i++) {
+        const SrSaveInfo &save = view.saves[i];
+        ImGui::PushID(i);
+        sr_save_host_date(save.modified, date, sizeof(date));
+        char label[SR_SAVE_FOLDER_MAX + 48];
+        snprintf(label, sizeof(label), "%s  %s", save.folder, date);
+        if (ImGui::Selectable(label, view.selected == i)) actions->saves_select = i + 1;
+        if (view.selected == i) {
+            ImGui::Indent();
+            if (save.title[0]) ImGui::TextUnformatted(save.title);
+            if (view.backup_count == 0) ImGui::TextDisabled("No backups yet.");
+            for (int b = 0; b < view.backup_count; b++) {
+                const SrSaveBackup &backup = view.backups[b];
+                ImGui::PushID(b);
+                ImGui::BeginDisabled(backup.current != 0);
+                if (ImGui::SmallButton("Restore")) actions->saves_restore = b + 1;
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                sr_save_host_date(backup.info.modified, date, sizeof(date));
+                ImGui::Text("%s%s", date, backup.current ? "  (the save now)" : "");
+                if (backup.info.detail[0] && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("%s", backup.info.detail);
+                ImGui::PopID();
+            }
+            ImGui::Unindent();
         }
-        if (!create_render_pass(swap_format))
-            return 0;
+        ImGui::PopID();
     }
-    if (!create_swap_views(swap_format, swap_extent, swap_images, swap_image_count))
-        return 0;
-    ImGui_ImplVulkan_SetMinImageCount(2);
-    return 1;
+    if (view.status[0])
+        ImGui::TextColored(
+            view.status_is_error ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
+                                 : ImVec4(0.45f, 0.90f, 0.55f, 1.0f),
+            "%s", view.status);
 }
 
-int sr_vk_imgui_build_frame(
-    SrSettingsOverlayState *state, const SrVkImguiFrameInfo *info,
-    SrVkImguiActions *actions) {
-    if (actions) memset(actions, 0, sizeof(*actions));
-    if (!g_state.initialized || !state || !info || !actions) return 0;
-
-    ImGuiIO &io = ImGui::GetIO();
-    io.FontGlobalScale = clamp_font_scale(state->draft.ui_scale);
-
-    ImGui_ImplVulkan_NewFrame();
-    ImGui_ImplSDL3_NewFrame();
-    ImGui::NewFrame();
-
+void build_settings(
+    SrSettingsOverlayState *state, const SrVkImguiFrameInfo *info, SrVkImguiActions *actions) {
     ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_FirstUseEver);
     float max_w = info->swap_width > 40 ? static_cast<float>(info->swap_width - 32) : 440.0f;
     float max_h = info->swap_height > 40 ? static_cast<float>(info->swap_height - 32) : 520.0f;
@@ -558,9 +464,12 @@ int sr_vk_imgui_build_frame(
             }
         }
 
+        // 5. Saves
+        if (info->saves && ImGui::CollapsingHeader("Saves")) build_saves(*info->saves, actions);
+
         ImGui::Separator();
 
-        // 5. Footer
+        // 6. Footer
         if (state->restart_required) {
             ImGui::TextColored(
                 ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
@@ -595,7 +504,258 @@ int sr_vk_imgui_build_frame(
     if (!open) {
         actions->close_requested = 1;
     }
+}
 
+void centered_text(const char *text) {
+    float width = ImGui::CalcTextSize(text).x, room = ImGui::GetContentRegionAvail().x;
+    if (width < room) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (room - width) * 0.5f);
+    ImGui::TextUnformatted(text);
+}
+
+// The PSP's own save dialog, in this window's words. The pad moves the cursor (save_picker.c);
+// a mouse clicks a row.
+void build_save_picker(const SrSavePicker &picker, SrVkImguiActions *actions) {
+    static int shown_cursor = -1;
+    const ImGuiIO &io = ImGui::GetIO();
+    const ImVec2 screen = io.DisplaySize;
+    float scale = screen.y / 350.0f;
+    if (screen.x / 560.0f < scale) scale = screen.x / 560.0f;
+    if (scale < 1.0f) scale = 1.0f;
+
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), screen, IM_COL32(0, 0, 0, 150));
+    ImGui::SetNextWindowPos(
+        ImVec2(screen.x * 0.5f, screen.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(screen.x * 0.86f, screen.y * 0.86f), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * scale, 10.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * scale, 4.0f * scale));
+    if (ImGui::Begin(
+            "##save-slots", nullptr,
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav |
+                ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::SetWindowFontScale(scale / io.FontGlobalScale);
+        const float line = ImGui::GetTextLineHeightWithSpacing();
+        const char *const verb = picker.kind == SR_SAVE_PICKER_SAVE ? "Save"
+            : picker.kind == SR_SAVE_PICKER_DELETE ? "Delete" : "Load";
+        const char *const confirm = picker.confirm_button == 0x2000u ? "Circle" : "Cross";
+        const char *const cancel = picker.confirm_button == 0x2000u ? "Cross" : "Circle";
+        ImGui::Text("%s Game", verb);
+        ImGui::Separator();
+
+        bool any = false;
+        for (int i = 0; i < picker.count; i++) any = any || sr_save_picker_can_choose(&picker, i);
+        if (picker.state == SR_SAVE_PICKER_CONFIRM) {
+            const SrSavePickerEntry &entry = picker.entries[picker.cursor];
+            char date[32];
+            sr_save_host_date(entry.modified, date, sizeof(date));
+            ImGui::Dummy(ImVec2(0.0f, line * 2.0f));
+            centered_text(
+                picker.kind == SR_SAVE_PICKER_SAVE ? "Overwrite this saved game?"
+                                                   : "Delete this saved game?");
+            ImGui::Dummy(ImVec2(0.0f, line * 0.5f));
+            char head[64];
+            snprintf(head, sizeof(head), "%s   %s", entry.name, date);
+            centered_text(head);
+            centered_text(entry.title);
+            ImGui::Dummy(ImVec2(0.0f, line));
+            const ImVec2 size(80.0f * scale, line * 1.4f);
+            ImGui::SetCursorPosX(
+                (ImGui::GetWindowWidth() - 2.0f * size.x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+            for (int yes = 1; yes >= 0; yes--) {
+                const bool on = (picker.confirm_yes != 0) == (yes != 0);
+                ImGui::PushStyleColor(
+                    ImGuiCol_Button,
+                    ImGui::GetStyleColorVec4(on ? ImGuiCol_ButtonActive : ImGuiCol_FrameBg));
+                if (ImGui::Button(yes ? "Yes" : "No", size)) actions->picker_answer = yes ? 1 : 2;
+                ImGui::PopStyleColor();
+                if (yes) ImGui::SameLine();
+            }
+        } else if (!any) {
+            ImGui::Dummy(ImVec2(0.0f, line * 3.0f));
+            centered_text("There are no saved games.");
+        } else {
+            const float detail_height = line * 4.0f;
+            ImGui::BeginChild(
+                "##slots", ImVec2(0.0f, -(detail_height + line * 1.6f)), 0,
+                ImGuiWindowFlags_NoNav);
+            for (int i = 0; i < picker.count; i++) {
+                const SrSavePickerEntry &entry = picker.entries[i];
+                char date[32] = "";
+                ImGui::PushID(i);
+                if (entry.exists) sr_save_host_date(entry.modified, date, sizeof(date));
+                ImGui::BeginDisabled(!sr_save_picker_can_choose(&picker, i));
+                const float x = ImGui::GetCursorPosX();
+                if (ImGui::Selectable("##slot", picker.cursor == i)) actions->picker_choose = i + 1;
+                if (picker.cursor == i && shown_cursor != i) ImGui::SetScrollHereY();
+                ImGui::SameLine(x);
+                ImGui::TextUnformatted(entry.name);
+                ImGui::SameLine(x + 60.0f * scale);
+                ImGui::TextUnformatted(entry.exists ? entry.title : "(empty)");
+                if (entry.exists) {
+                    ImGui::SameLine(
+                        ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(date).x);
+                    ImGui::TextUnformatted(date);
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            shown_cursor = picker.cursor;
+            ImGui::EndChild();
+            ImGui::Separator();
+            ImGui::BeginChild(
+                "##detail", ImVec2(0.0f, detail_height), 0,
+                ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(picker.entries[picker.cursor].detail);
+            ImGui::PopTextWrapPos();
+            ImGui::EndChild();
+        }
+        ImGui::SetCursorPosY(ImGui::GetWindowHeight() - line * 1.5f);
+        ImGui::TextDisabled("%s: %s   %s: Back", confirm,
+            any && picker.state == SR_SAVE_PICKER_LIST ? verb : "OK", cancel);
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("Back").x);
+        if (ImGui::Selectable("Back", false, 0, ImGui::CalcTextSize("Back")))
+            actions->picker_cancel = 1;
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
+}  // namespace
+
+extern "C" {
+
+int sr_vk_imgui_init(const SrVkImguiInitInfo *info) {
+    if (g_state.initialized) return 1;
+    if (!info || !info->window || !info->instance || !info->physical_device ||
+        !info->device || !info->queue || !info->swap_images ||
+        info->swap_image_count < 2 || info->swap_image_count > kMaxSwapImages) {
+        fprintf(
+            stderr,
+            "sdl3vk: imgui init skipped (invalid device or swapchain count %u)\n",
+            info ? info->swap_image_count : 0u);
+        return 0;
+    }
+
+    g_state.device = info->device;
+    memset(&g_state.stats, 0, sizeof(g_state.stats));
+
+    if (!create_render_pass(info->swap_format) ||
+        !create_swap_views(
+            info->swap_format, info->swap_extent,
+            info->swap_images, info->swap_image_count)) {
+        sr_vk_imgui_shutdown();
+        return 0;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    g_state.context_created = true;
+
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    apply_tactical_theme();
+
+    if (!ImGui_ImplSDL3_InitForVulkan(info->window)) {
+        fprintf(stderr, "sdl3vk: ImGui_ImplSDL3_InitForVulkan failed\n");
+        sr_vk_imgui_shutdown();
+        return 0;
+    }
+    g_state.sdl3_initialized = true;
+    ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
+
+    ImGui_ImplVulkan_InitInfo vk_info = {};
+    vk_info.ApiVersion = VK_API_VERSION_1_1;
+    vk_info.Instance = info->instance;
+    vk_info.PhysicalDevice = info->physical_device;
+    vk_info.Device = info->device;
+    vk_info.QueueFamily = info->queue_family;
+    vk_info.Queue = info->queue;
+    vk_info.PipelineCache = info->pipeline_cache;
+    vk_info.RenderPass = g_state.render_pass;
+    vk_info.MinImageCount = 2;
+    vk_info.ImageCount = info->swap_image_count;
+    vk_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    vk_info.DescriptorPoolSize = 16;
+    vk_info.CheckVkResultFn = check_vk_result;
+
+    if (!ImGui_ImplVulkan_Init(&vk_info)) {
+        fprintf(stderr, "sdl3vk: ImGui_ImplVulkan_Init failed\n");
+        sr_vk_imgui_shutdown();
+        return 0;
+    }
+    g_state.vulkan_initialized = true;
+    g_state.initialized = true;
+    fprintf(
+        stderr, "sdl3vk: Dear ImGui %s overlay initialized (%u swap images)\n",
+        IMGUI_VERSION, info->swap_image_count);
+    return 1;
+}
+
+int sr_vk_imgui_is_initialized(void) {
+    return g_state.initialized ? 1 : 0;
+}
+
+void sr_vk_imgui_process_event(const SDL_Event *event) {
+    if (!g_state.initialized || !event) return;
+    ImGui_ImplSDL3_ProcessEvent(event);
+}
+
+int sr_vk_imgui_want_capture_keyboard(void) {
+    if (!g_state.initialized) return 0;
+    return ImGui::GetIO().WantCaptureKeyboard ? 1 : 0;
+}
+
+int sr_vk_imgui_want_capture_mouse(void) {
+    if (!g_state.initialized) return 0;
+    return ImGui::GetIO().WantCaptureMouse ? 1 : 0;
+}
+
+void sr_vk_imgui_release_swapchain(void) {
+    if (!g_state.device) return;
+    destroy_swap_views();
+}
+
+int sr_vk_imgui_rebuild_swapchain(
+    VkFormat swap_format, VkExtent2D swap_extent,
+    const VkImage *swap_images, uint32_t swap_image_count) {
+    if (!g_state.initialized) return 1;
+    destroy_swap_views();
+    if (swap_image_count < 2 || swap_image_count > kMaxSwapImages) {
+        fprintf(
+            stderr, "sdl3vk: imgui rebuild skipped (invalid image count %u)\n",
+            swap_image_count);
+        return 0;
+    }
+    if (swap_format != g_state.swap_format) {
+        if (g_state.render_pass) {
+            vkDestroyRenderPass(g_state.device, g_state.render_pass, nullptr);
+            g_state.render_pass = VK_NULL_HANDLE;
+        }
+        if (!create_render_pass(swap_format))
+            return 0;
+    }
+    if (!create_swap_views(swap_format, swap_extent, swap_images, swap_image_count))
+        return 0;
+    ImGui_ImplVulkan_SetMinImageCount(2);
+    return 1;
+}
+
+int sr_vk_imgui_build_frame(
+    SrSettingsOverlayState *state, const SrVkImguiFrameInfo *info,
+    SrVkImguiActions *actions) {
+    if (actions) memset(actions, 0, sizeof(*actions));
+    if (!g_state.initialized || !state || !info || !actions) return 0;
+
+    ImGuiIO &io = ImGui::GetIO();
+    io.FontGlobalScale = clamp_font_scale(state->draft.ui_scale);
+
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplSDL3_NewFrame();
+    ImGui::NewFrame();
+    if (info->save_picker) build_save_picker(*info->save_picker, actions);
+    if (state->visible) build_settings(state, info, actions);
     ImGui::Render();
     ImDrawData *draw_data = ImGui::GetDrawData();
     if (draw_data) {
@@ -604,6 +764,7 @@ int sr_vk_imgui_build_frame(
     }
     return 1;
 }
+
 
 int sr_vk_imgui_record(VkCommandBuffer cmd, uint32_t swap_image_index) {
     if (!g_state.initialized || !cmd || swap_image_index >= g_state.image_count)

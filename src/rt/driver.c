@@ -27,6 +27,7 @@
 #include "log_file.h"
 #include "platform.h"
 #include "recomp.h"
+#include "save_host.h"
 #include "settings_path.h"
 #include "startup_check.h"
 #include "pointer_input.h"
@@ -287,6 +288,8 @@ static void set_environment(const char *name, const char *value) {
  *   --turn-speed <n>     enemy turns and unit actions at n times normal speed, 1 to 8 (SR_TURN_SPEED)
  *   --pace <factors>     shorten parts of an action 1 to 4 times: 3, or move=2,cutin=4,camera=2,wait=3 (SR_PACE)
  *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
+ *   --saves <command>    list, back up, restore, export or import saves instead of running the
+ *                        game; everything after it belongs to the command (save_host.h)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
     int argc, char **argv, const char **log_path,
@@ -447,6 +450,8 @@ static int take_player_options(
             set_environment("SR_TEXREP_ALLOW_VRAM", "1");
             continue;
         }
+        if (strcmp(name, "--saves") == 0)
+            exit(sr_save_host_command(argc - i - 1, argv + i + 1));
         if (strcmp(name, "--fullscreen") == 0) {
             set_environment("SR_FULLSCREEN", "1");
             continue;

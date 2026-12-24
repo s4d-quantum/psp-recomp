@@ -401,6 +401,9 @@ line:
   `logs/<exe>.log`. Program resources (VFPU tables, fonts) still come from the
   resource folder. `SR_SETTINGS_DIR`, `SR_MEMSTICK` and `SR_FSDIR` still
   override single locations.
+- `--saves list|backups|restore|export|import ...` works on the save folders
+  and exits without starting the game; it must be the last option, after
+  `--data-dir`. Needs `SR_SAVE_GAME_ID` (the disc ID) at compile time.
 - `--log <file>` copies everything printed to stderr into a log file, keeping
   the previous run's as `<name>.previous.log`. With a data folder the game logs
   to `logs/<exe>.log` unless `SR_LOG=0`; `SR_LOG_FILE` sets the path. The crash
@@ -434,6 +437,12 @@ Set these environment variables before running the game to control runtime featu
   A/V-drift diagnostics.
 - `SR_NO_DIALOGS=1`: Suppress native message boxes and choose their configured
   default button. Netconf and Game Sharing remain deterministic offline cancels.
+- `SR_SAVE_DIALOG=1|0`: Always or never show the save slot list. By default it
+  is shown when there is a window and `SR_NO_DIALOGS` is not set. Without it,
+  list modes take the slot named in the request, or its first one.
+- `SR_SAVE_BACKUPS=<folder>|0`: Where earlier versions of saves are kept (10 per
+  slot), or `0` for none. Default: `save-backups` in the data folder.
+- `SR_CAPTURE_WINDOW=1`: Vulkan frame captures include the overlays.
 - `SR_SAVEDATA_MIGRATE=1`: After loading a legacy plaintext save produced by an
   older runtime build, rewrite it in PSP/PPSSPP-compatible secure format using
   the game's live key.

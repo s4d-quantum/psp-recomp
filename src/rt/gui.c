@@ -4,6 +4,7 @@
 #ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "savedata.h"
 #include "graphics_config.h"
 #include "graphics_settings.h"
 #include "input_config.h"
@@ -567,6 +568,7 @@ int gui_on(void) { return s_on; }
 uint32_t gui_buttons(void) { return s_buttons; }
 void gui_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
 int gui_pad_present(void) { return s_pad_present; }
+int gui_draws_save_dialog(void) { return 0; }
 int gui_message(
     const char *text, int yes_no, int allow_cancel, int default_no) {
     int fallback = yes_no && default_no ? 2 : 1;

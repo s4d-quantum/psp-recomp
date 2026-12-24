@@ -1,6 +1,7 @@
 /* Headless / software-only GUI stub for builds without a hardware presenter. */
 
 #include "recomp.h"
+#include "savedata.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,10 @@ void gui_analog(uint8_t *lx, uint8_t *ly) {
 }
 
 int gui_pad_present(void) {
+    return 0;
+}
+
+int gui_draws_save_dialog(void) {
     return 0;
 }
 

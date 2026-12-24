@@ -31,6 +31,8 @@
 #include "../platform.h"
 #include "../recomp.h"
 #include "../pointer_input.h"
+#include "../save_host.h"
+#include "../savedata.h"
 #include "../settings_overlay_state.h"
 #include "../widescreen.h"
 #include "../window_mode.h"
@@ -105,6 +107,8 @@ static int      s_pad_present;
 static SrVkPresentCache s_present_cache;
 static uint64_t s_present_reused;
 static int s_present_repeats;
+static int s_save_picker_shown;
+static int s_capture_window;   /* SR_CAPTURE_WINDOW=1: captures show the window, with the overlays */
 static SrPostChainPlan s_post_plan;
 static int s_post_enabled;
 static uint32_t s_post_width;
@@ -429,6 +433,14 @@ static int create_swapchain(void) {
     sci.imageExtent      = ext;
     sci.imageArrayLayers = 1;
     sci.imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (s_capture_window) {
+        if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+            sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        } else {
+            fprintf(stderr, "sdl3vk: this surface has no window captures\n");
+            s_capture_window = 0;
+        }
+    }
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform     = caps.currentTransform;
     sci.compositeAlpha   = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -458,6 +470,29 @@ static int create_swapchain(void) {
         }
     }
     return 1;
+}
+
+/* Dear ImGui starts when something is first shown with it. */
+static int ensure_imgui(void) {
+    if (!s_dev) return 0;
+    if (sr_vk_imgui_is_initialized()) return 1;
+    SrVkImguiInitInfo info = {0};
+    info.window = s_win;
+    info.instance = s_inst;
+    info.physical_device = s_pdev;
+    info.device = s_dev;
+    info.queue_family = s_qfam;
+    info.queue = s_queue;
+    info.pipeline_cache = s_pipeline_cache.handle;
+    info.swap_format = s_swap_fmt;
+    info.swap_extent = s_swap_ext;
+    info.swap_images = s_swap_img;
+    info.swap_image_count = s_swap_n;
+    return sr_vk_imgui_init(&info);
+}
+
+int sdl3vk_draws_overlay(void) {
+    return ensure_imgui();
 }
 
 static void log_window_metrics(const char *reason) {
@@ -576,6 +611,11 @@ int sdl3vk_init(const char *title) {
     const char *repeats = getenv("SR_GPU_PRESENT_REPEATS");
     s_present_repeats = repeats && repeats[0] && strcmp(repeats, "0") != 0;
     s_present_reused = 0;
+    s_save_picker_shown = 0;
+    {
+        const char *window = getenv("SR_CAPTURE_WINDOW");
+        s_capture_window = window && window[0] && strcmp(window, "0") != 0;
+    }
     s_capture_count = 0;
     s_gpu_flip = 0;
     s_last_gpu_flip = 0;
@@ -976,19 +1016,7 @@ int sdl3vk_init(const char *title) {
         s_post_plan.uses_smaa ? "enabled" : "off",
         s_post_plan.count);
     if (s_overlay_start_open) {
-        SrVkImguiInitInfo imgui_info = {0};
-        imgui_info.window = s_win;
-        imgui_info.instance = s_inst;
-        imgui_info.physical_device = s_pdev;
-        imgui_info.device = s_dev;
-        imgui_info.queue_family = s_qfam;
-        imgui_info.queue = s_queue;
-        imgui_info.pipeline_cache = s_pipeline_cache.handle;
-        imgui_info.swap_format = s_swap_fmt;
-        imgui_info.swap_extent = s_swap_ext;
-        imgui_info.swap_images = s_swap_img;
-        imgui_info.swap_image_count = s_swap_n;
-        if (sr_vk_imgui_init(&imgui_info)) {
+        if (ensure_imgui()) {
             sr_overlay_state_set_visible(&s_overlay, 1);
         } else {
             fprintf(stderr, "sdl3vk: --overlay requested but Dear ImGui init failed\n");
@@ -1014,23 +1042,9 @@ static void toggle_fullscreen(void) {
 }
 
 static void toggle_settings_overlay(void) {
-    if (!s_overlay.visible && !sr_vk_imgui_is_initialized()) {
-        SrVkImguiInitInfo imgui_info = {0};
-        imgui_info.window = s_win;
-        imgui_info.instance = s_inst;
-        imgui_info.physical_device = s_pdev;
-        imgui_info.device = s_dev;
-        imgui_info.queue_family = s_qfam;
-        imgui_info.queue = s_queue;
-        imgui_info.pipeline_cache = s_pipeline_cache.handle;
-        imgui_info.swap_format = s_swap_fmt;
-        imgui_info.swap_extent = s_swap_ext;
-        imgui_info.swap_images = s_swap_img;
-        imgui_info.swap_image_count = s_swap_n;
-        if (!sr_vk_imgui_init(&imgui_info)) {
-            fprintf(stderr, "sdl3vk: Dear ImGui overlay unavailable in this build\n");
-            return;
-        }
+    if (!s_overlay.visible && !ensure_imgui()) {
+        fprintf(stderr, "sdl3vk: Dear ImGui overlay unavailable in this build\n");
+        return;
     }
     sr_overlay_state_toggle(&s_overlay);
 }
@@ -1158,7 +1172,7 @@ static void poll_input(int *quit, int *redraw) {
             : SR_HOST_SYSTEM_RESUME,
         redraw);
     while (SDL_PollEvent(&ev)) {
-        if (sr_vk_imgui_is_initialized() && s_overlay.visible) {
+        if (sr_vk_imgui_is_initialized() && (s_overlay.visible || sr_savedata_dialog())) {
             sr_vk_imgui_process_event(&ev);
         }
         if ((ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST) ||
@@ -1189,6 +1203,10 @@ static void poll_input(int *quit, int *redraw) {
                 if (s_overlay.visible) {
                     sr_overlay_state_set_visible(&s_overlay, 0);
                     *redraw = 1;
+                    break;
+                }
+                if (sr_savedata_dialog()) {
+                    if (!ev.key.repeat) sr_savedata_dialog_cancel();
                     break;
                 }
                 *quit = 1;
@@ -1278,7 +1296,8 @@ static void poll_input(int *quit, int *redraw) {
     int block_kb = sr_overlay_state_blocks_keyboard(
         &s_overlay, sr_vk_imgui_want_capture_keyboard());
     int block_mouse = sr_overlay_state_blocks_mouse(
-        &s_overlay, sr_vk_imgui_want_capture_mouse());
+        &s_overlay, sr_vk_imgui_want_capture_mouse()) ||
+        sr_savedata_dialog() != NULL; /* the slot list takes its clicks through ImGui */
     if (block_mouse) sr_pointer_host_clear();
     s_buttons = sr_input_buttons(
         block_kb ? NULL : sr_input_sdl_key_down, (void *)k,
@@ -1345,6 +1364,42 @@ static void barrier(VkCommandBuffer cmd, VkImage img,
     vkCmdPipelineBarrier(cmd, src_st, dst_st, 0, 0, NULL, 0, NULL, 1, &mb);
 }
 
+/* Copies the finished swapchain image, which is in PRESENT_SRC, to the capture buffer. */
+static int record_window_capture(uint32_t index, int drawn) {
+    if (!ensure_capture_buffer(
+            (VkDeviceSize)s_swap_ext.width * (VkDeviceSize)s_swap_ext.height * 4u))
+        return 0;
+    barrier(s_cmd, s_swap_img[index],
+            VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            drawn ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy copy = {0};
+    copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy.imageSubresource.layerCount = 1;
+    copy.imageExtent.width = s_swap_ext.width;
+    copy.imageExtent.height = s_swap_ext.height;
+    copy.imageExtent.depth = 1;
+    vkCmdCopyImageToBuffer(
+        s_cmd, s_swap_img[index], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        s_capture_buffer, 1, &copy);
+    VkBufferMemoryBarrier host = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    host.buffer = s_capture_buffer;
+    host.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(
+        s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+        0, 0, NULL, 1, &host, 0, NULL);
+    barrier(s_cmd, s_swap_img[index],
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_ACCESS_TRANSFER_READ_BIT, 0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    return 1;
+}
+
 /* Blit the source region to the swapchain; the CPU path uploads it first. */
 static int present_common(
     VkImage src, int srcw, int srch, int do_upload, uint64_t generation,
@@ -1370,7 +1425,10 @@ static int present_common(
         redraw = 1;
     }
     s_overlay.was_visible = s_overlay.visible;
-    if (s_overlay.visible && sr_vk_imgui_is_initialized()) {
+    const SrSavePicker *save_picker = sr_savedata_dialog();
+    if (save_picker || s_save_picker_shown) redraw = 1;
+    s_save_picker_shown = save_picker != NULL;
+    if ((s_overlay.visible || save_picker) && sr_vk_imgui_is_initialized()) {
         const char *cfg_path = sr_graphics_config_path();
         SrVkImguiFrameInfo frame_info = {0};
         SrVkImguiActions actions = {0};
@@ -1387,6 +1445,8 @@ static int present_common(
         frame_info.last_gpu_ms = s_last_gpu_ms;
         frame_info.graphics_config_path = cfg_path;
         frame_info.input_config_path = sr_input_config_path();
+        frame_info.save_picker = save_picker;
+        if (s_overlay.visible) frame_info.saves = sr_save_host_view();
         if (sr_vk_imgui_build_frame(&s_overlay, &frame_info, &actions)) {
             if (actions.toggle_fullscreen) {
                 toggle_fullscreen();
@@ -1418,7 +1478,12 @@ static int present_common(
             if (actions.close_requested) {
                 sr_overlay_state_set_visible(&s_overlay, 0);
             }
-            overlay_render = s_overlay.visible != 0;
+            if (actions.saves_select) sr_save_host_view_select(actions.saves_select - 1);
+            if (actions.saves_restore) sr_save_host_view_restore(actions.saves_restore - 1);
+            if (actions.picker_choose) sr_savedata_dialog_choose(actions.picker_choose - 1);
+            if (actions.picker_answer) sr_savedata_dialog_answer(actions.picker_answer == 1);
+            if (actions.picker_cancel) sr_savedata_dialog_cancel();
+            overlay_render = s_overlay.visible != 0 || save_picker;
         }
     }
     if (s_post_enabled &&
@@ -1439,7 +1504,8 @@ static int present_common(
         return 1;
     }
     sr_vk_present_invalidate(&s_present_cache);
-    if (capture_requested) {
+    int window_capture = capture_requested && s_capture_window;
+    if (capture_requested && !window_capture) {
         const char *internal_setting =
             getenv("SR_VULKAN_CAPTURE_INTERNAL");
         int internal_resolution =
@@ -1461,7 +1527,7 @@ static int present_common(
             capture_layout.sample_offset = (uint32_t)displayh;
         }
     }
-    if (capture_requested &&
+    if (capture_requested && !window_capture &&
         !ensure_capture_buffer(
             (VkDeviceSize)(uint32_t)displayw *
             (VkDeviceSize)(uint32_t)displayh * 4u)) {
@@ -1527,6 +1593,7 @@ static int present_common(
         }
         VkImage display_source = src;
         int capture_bgra = do_upload;
+        uint32_t capture_width = (uint32_t)displayw, capture_height = (uint32_t)displayh;
         if (s_post_enabled) {
             display_source = sr_vk_post_record(
                 s_cmd, src, (uint32_t)srcw, (uint32_t)srch,
@@ -1537,7 +1604,7 @@ static int present_common(
             }
             capture_bgra = 0;
         }
-        if (capture_requested) {
+        if (capture_requested && !window_capture) {
             VkBufferImageCopy copy = {0};
             copy.imageSubresource.aspectMask =
                 VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1632,6 +1699,17 @@ static int present_common(
                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
         }
+        if (window_capture) {
+            if (!record_window_capture(idx, overlay_render)) return -2;
+            capture_width = s_swap_ext.width;
+            capture_height = s_swap_ext.height;
+            capture_layout.width = capture_width;
+            capture_layout.height = capture_height;
+            capture_layout.source_step = 1u;
+            capture_layout.sample_offset = 0u;
+            capture_bgra = s_swap_fmt == VK_FORMAT_B8G8R8A8_UNORM ||
+                           s_swap_fmt == VK_FORMAT_B8G8R8A8_SRGB;
+        }
         if (s_timestamp_pool) {
             vkCmdWriteTimestamp(
                 s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -1682,8 +1760,8 @@ static int present_common(
                 (uint64_t)PSP_W * PSP_H * 4u;
         if (capture_requested)
             s_host_readback_bytes +=
-                (uint64_t)(uint32_t)displayw *
-                (uint64_t)(uint32_t)displayh * 4u;
+                (uint64_t)capture_width *
+                (uint64_t)capture_height * 4u;
         if (s_timestamp_pool) {
             uint64_t timestamps[2] = {0, 0};
             VkResult query_result = vkGetQueryPoolResults(
@@ -1714,7 +1792,7 @@ static int present_common(
             s_capture_count = 0;
             for (int i = 0; i < count; i++) {
                 if (!write_capture(
-                        s_capture_path[i], (uint32_t)displayw,
+                        s_capture_path[i], capture_width,
                         &capture_layout, capture_bgra)) {
                     capture_ok = 0;
                 } else {

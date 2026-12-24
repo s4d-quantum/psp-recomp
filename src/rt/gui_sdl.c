@@ -1,4 +1,5 @@
 #include "recomp.h"
+#include "savedata.h"
 
 #include "fps_counter.h"
 #include "ge_shared.h"
@@ -192,6 +193,10 @@ void gui_analog(uint8_t *lx, uint8_t *ly) {
 
 int gui_pad_present(void) {
     return s_pad_present;
+}
+
+int gui_draws_save_dialog(void) {
+    return s_on && sdl3vk_draws_overlay();
 }
 
 int gui_message(
