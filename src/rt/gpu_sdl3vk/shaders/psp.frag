@@ -332,7 +332,11 @@ uint logic_rgb(int operation, uint source, uint destination) {
 }
 
 int dither_value(ivec2 pixel) {
-    int row = pc.dither_rows[pixel.y & 3];
+    /* Not pc.dither_rows[y]: a push constant may only be indexed with a value that is the same
+     * for all pixels shaded together. RADV gives them all the row of one of them. */
+    ivec4 rows = pc.dither_rows;
+    int y = pixel.y & 3;
+    int row = y == 0 ? rows.x : y == 1 ? rows.y : y == 2 ? rows.z : rows.w;
     int value = (row >> ((pixel.x & 3) * 4)) & 15;
     return value >= 8 ? value - 16 : value;
 }
