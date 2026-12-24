@@ -15,6 +15,10 @@
 #define IDC_D3D12_SHADING 1004
 #define IDC_ANTI_ALIASING 1005
 #define IDC_SKIP_STARTUP 1006
+#define IDC_TURN_SPEED 1007
+#define IDC_PACE 1010 /* and one for each group */
+
+#define CLIENT_WIDTH 618
 
 typedef struct GraphicsDialogContext {
     SrGraphicsConfig config;
@@ -72,6 +76,44 @@ static void center_dialog(HWND dialog) {
         0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
+static void set_client_size(HWND dialog, int width, int height) {
+    RECT bounds = {0, 0, width, height};
+    AdjustWindowRectEx(
+        &bounds, (DWORD)GetWindowLongPtr(dialog, GWL_STYLE), FALSE,
+        (DWORD)GetWindowLongPtr(dialog, GWL_EXSTYLE));
+    SetWindowPos(
+        dialog, NULL, 0, 0, bounds.right - bounds.left,
+        bounds.bottom - bounds.top, SWP_NOMOVE | SWP_NOZORDER);
+}
+
+/* A list with "Off" and the speeds from 2x to `last`. */
+static void add_speed(
+    HWND dialog, const char *text, int y, int identifier,
+    int last, int current) {
+    HWND combo;
+    int selected = 0;
+    add_control(dialog, 0, "STATIC", text, 0, 368, y + 4, 106, 20, 0);
+    combo = add_control(
+        dialog, WS_EX_CLIENTEDGE, "COMBOBOX", "",
+        WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        476, y, 126, 180, identifier);
+    add_combo_item(combo, "Off", 1, &selected, current);
+    for (int speed = 2; speed <= last; speed++) {
+        char label[16];
+        snprintf(label, sizeof(label), "%dx", speed);
+        add_combo_item(combo, label, speed, &selected, current);
+    }
+    SendMessage(combo, CB_SETCURSEL, (WPARAM)selected, 0);
+}
+
+static uint32_t chosen_speed(HWND dialog, int identifier, uint32_t current) {
+    HWND combo = GetDlgItem(dialog, identifier);
+    LRESULT index = SendMessage(combo, CB_GETCURSEL, 0, 0);
+    return index == CB_ERR
+        ? current
+        : (uint32_t)SendMessage(combo, CB_GETITEMDATA, (WPARAM)index, 0);
+}
+
 static INT_PTR CALLBACK graphics_dialog_proc(
     HWND dialog, UINT message, WPARAM wparam, LPARAM lparam) {
     GraphicsDialogContext *context =
@@ -92,7 +134,8 @@ static INT_PTR CALLBACK graphics_dialog_proc(
         int button_y = 252;
         const char *description =
             "Internal resolution improves geometry and edges. xBRZ improves game textures "
-            "on hardware renderers. SMAA smooths the final D3D12 image.";
+            "on hardware renderers. SMAA smooths the final image. The speeds on the right "
+            "shorten the other side's turn and parts of each action.";
         char label[64];
 
         context = (GraphicsDialogContext *)lparam;
@@ -186,9 +229,9 @@ static INT_PTR CALLBACK graphics_dialog_proc(
             anti_aliasing, "Off", SR_GRAPHICS_ANTI_ALIASING_OFF,
             &selected_anti_aliasing,
             context->config.anti_aliasing);
-#ifdef SR_D3D12
+#if defined(SR_D3D12) || defined(SR_SDL3VK_SMAA)
         add_combo_item(
-            anti_aliasing, "SMAA 1x High (D3D12)",
+            anti_aliasing, "SMAA 1x High",
             SR_GRAPHICS_ANTI_ALIASING_SMAA,
             &selected_anti_aliasing,
             context->config.anti_aliasing);
@@ -216,6 +259,19 @@ static INT_PTR CALLBACK graphics_dialog_proc(
             d3d12_shading, CB_SETCURSEL,
             (WPARAM)selected_d3d12_shading, 0);
 
+        add_speed(
+            dialog, "Turn speed-up:", 13, IDC_TURN_SPEED,
+            (int)SR_GRAPHICS_TURN_SPEED_MAX,
+            (int)context->config.turn_speed);
+        for (int group = 0; group < SR_PACE_COUNT; group++) {
+            static const char *const names[SR_PACE_COUNT] = {
+                "Walking:", "Cut-ins:", "Camera:", "Pauses:"};
+            add_speed(
+                dialog, names[group], 51 + 38 * group, IDC_PACE + group,
+                (int)SR_GRAPHICS_PACE_MAX,
+                (int)context->config.pace[group]);
+        }
+
 #ifdef SR_SKIP_STARTUP_PRESENT
         {
             HWND skip_startup = add_control(
@@ -237,15 +293,16 @@ static INT_PTR CALLBACK graphics_dialog_proc(
 #endif
         add_control(
             dialog, 0, "STATIC", description,
-            0, 16, help_y, 326, 44, 0);
+            0, 16, help_y, CLIENT_WIDTH - 32, 44, 0);
         add_control(
             dialog, 0, "BUTTON", "Save",
             WS_TABSTOP | BS_DEFPUSHBUTTON,
-            176, button_y, 80, 27, IDOK);
+            CLIENT_WIDTH - 182, button_y, 80, 27, IDOK);
         add_control(
             dialog, 0, "BUTTON", "Cancel",
             WS_TABSTOP | BS_PUSHBUTTON,
-            262, button_y, 80, 27, IDCANCEL);
+            CLIENT_WIDTH - 96, button_y, 80, 27, IDCANCEL);
+        set_client_size(dialog, CLIENT_WIDTH, button_y + 43);
         center_dialog(dialog);
         return TRUE;
     }
@@ -269,6 +326,7 @@ static INT_PTR CALLBACK graphics_dialog_proc(
                 SendMessage(anti_aliasing, CB_GETCURSEL, 0, 0);
             LRESULT d3d12_shading_index =
                 SendMessage(d3d12_shading, CB_GETCURSEL, 0, 0);
+            const SrGraphicsConfig before = context->config;
             char error[512];
             if (renderer_index == CB_ERR ||
                 resolution_index == CB_ERR ||
@@ -283,8 +341,6 @@ static INT_PTR CALLBACK graphics_dialog_proc(
             context->config.renderer = (int)SendMessage(
                 renderer, CB_GETITEMDATA,
                 (WPARAM)renderer_index, 0);
-            context->config.quality_mode =
-                SR_GRAPHICS_QUALITY_MANUAL;
             context->config.internal_resolution =
                 (uint32_t)SendMessage(
                     resolution, CB_GETITEMDATA,
@@ -301,6 +357,18 @@ static INT_PTR CALLBACK graphics_dialog_proc(
                 (uint32_t)SendMessage(
                     d3d12_shading, CB_GETITEMDATA,
                     (WPARAM)d3d12_shading_index, 0);
+            /* Automatic quality stays until one of its values is chosen here. */
+            if (context->config.internal_resolution !=
+                    before.internal_resolution ||
+                context->config.texture_scale != before.texture_scale ||
+                context->config.anti_aliasing != before.anti_aliasing)
+                context->config.quality_mode =
+                    SR_GRAPHICS_QUALITY_MANUAL;
+            context->config.turn_speed = chosen_speed(
+                dialog, IDC_TURN_SPEED, before.turn_speed);
+            for (int group = 0; group < SR_PACE_COUNT; group++)
+                context->config.pace[group] = chosen_speed(
+                    dialog, IDC_PACE + group, before.pace[group]);
 #ifdef SR_SKIP_STARTUP_PRESENT
             context->config.skip_startup =
                 SendMessage(
@@ -309,13 +377,12 @@ static INT_PTR CALLBACK graphics_dialog_proc(
 #endif
             if (context->config.anti_aliasing ==
                     SR_GRAPHICS_ANTI_ALIASING_SMAA &&
-                context->config.renderer !=
-                    SR_GRAPHICS_RENDERER_AUTO &&
-                context->config.renderer !=
-                    SR_GRAPHICS_RENDERER_D3D12) {
+                context->config.renderer ==
+                    SR_GRAPHICS_RENDERER_SOFTWARE) {
+                context->config = before;
                 MessageBoxA(
                     dialog,
-                    "SMAA 1x currently requires the D3D12 renderer.",
+                    "SMAA requires a hardware renderer.",
                     "Graphics Settings", MB_OK | MB_ICONERROR);
                 return TRUE;
             }
