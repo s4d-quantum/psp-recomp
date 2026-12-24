@@ -17,6 +17,7 @@ static char s_config_path[1024];
 static int s_initialized;
 static int s_first_run;
 static int s_live_aspect_override;
+static unsigned s_features = SR_GRAPHICS_FEATURE_ALL;
 
 static int text_equal(const char *left, const char *right) {
     while (*left && *right) {
@@ -278,6 +279,11 @@ const char *sr_graphics_input_mode_name(int input_mode) {
     }
 }
 
+/* Some Windows editors put one at the start of a text file. */
+static size_t byte_order_mark(const char *text) {
+    return strncmp(text, "\xef\xbb\xbf", 3) == 0 ? 3u : 0u;
+}
+
 int sr_graphics_config_parse(
     SrGraphicsConfig *config, const char *text,
     char *error, size_t error_size) {
@@ -290,6 +296,7 @@ int sr_graphics_config_parse(
         set_error(error, error_size, 0, "invalid graphics config", NULL);
         return 0;
     }
+    cursor += byte_order_mark(text);
 
     while (*cursor) {
         char line[512];
@@ -917,7 +924,51 @@ int sr_graphics_config_set_live(
     return 1;
 }
 
+unsigned sr_graphics_features(void) {
+    return s_features;
+}
+
+static void note_unused(const char *renderer, const char *setting) {
+    fprintf(
+        stderr, "graphics: %s has no effect with the %s renderer%s\n", setting, renderer,
+#if defined(_WIN32) && !defined(SR_SDL3VK)
+        "; it needs a build with the Vulkan renderer"
+#else
+        "; it needs renderer = vk"
+#endif
+    );
+}
+
+void sr_graphics_set_features(const char *renderer, unsigned features) {
+    const char *layer = getenv("SR_UI_LAYER"), *open = getenv("SR_OVERLAY_OPEN");
+    const char *chain = getenv("SR_POST_CHAIN");
+    s_features = SR_GRAPHICS_FEATURE_ALL; /* to see what is asked for */
+    if (!(features & SR_GRAPHICS_FEATURE_ASPECT) &&
+        sr_graphics_effective_aspect() != SR_GRAPHICS_ASPECT_NATIVE)
+        note_unused(renderer, "aspect_mode");
+    if (!(features & SR_GRAPHICS_FEATURE_UI_SCALE) &&
+        (sr_graphics_effective_ui_scale() != 1.0f ||
+         sr_graphics_effective_ui_scale_mode() != SR_GRAPHICS_UI_SCALE_AUTO))
+        note_unused(renderer, "ui_scale");
+    if (!(features & SR_GRAPHICS_FEATURE_UI_LAYER) && layer && !strcmp(layer, "on"))
+        note_unused(renderer, "--ui-layer on");
+    if (!(chain && chain[0])) chain = s_initialized ? s_config.post_chain : "";
+    if (!(features & SR_GRAPHICS_FEATURE_POST_CHAIN) && chain[0] && !text_equal(chain, "off"))
+        note_unused(renderer, "post_chain");
+    if (!(features & SR_GRAPHICS_FEATURE_OVERLAY) && open && open[0] && strcmp(open, "0") != 0)
+        note_unused(renderer, "--overlay");
+    s_features = features;
+}
+
+void sr_graphics_note_no_overlay(void) {
+    static int noted;
+    if (noted) return;
+    noted = 1;
+    fprintf(stderr, "graphics: the F1 settings need renderer = vk; use graphics.ini here\n");
+}
+
 int sr_graphics_effective_aspect(void) {
+    if (!(s_features & SR_GRAPHICS_FEATURE_ASPECT)) return SR_GRAPHICS_ASPECT_NATIVE;
     if (s_initialized && s_live_aspect_override)
         return s_config.aspect_mode;
     {
@@ -931,6 +982,7 @@ int sr_graphics_effective_aspect(void) {
 }
 
 float sr_graphics_effective_ui_scale(void) {
+    if (!(s_features & SR_GRAPHICS_FEATURE_UI_SCALE)) return 1.0f;
     if (s_initialized && s_live_aspect_override)
         return s_config.ui_scale;
     {
@@ -949,6 +1001,7 @@ float sr_graphics_effective_ui_scale(void) {
 }
 
 int sr_graphics_effective_ui_scale_mode(void) {
+    if (!(s_features & SR_GRAPHICS_FEATURE_UI_SCALE)) return SR_GRAPHICS_UI_SCALE_AUTO;
     if (s_initialized && s_live_aspect_override)
         return s_config.ui_scale_mode;
     {
@@ -987,9 +1040,83 @@ unsigned sr_graphics_effective_pace(int group) {
     return s_initialized ? s_config.pace[group] : 1u;
 }
 
+/* Length of the setting's name at the start of a line, 0 for a comment or an empty line. */
+static size_t setting_name(const char **line, size_t length) {
+    const char *start = *line, *end = start + length, *name_end;
+    while (start < end && isspace((unsigned char)*start)) start++;
+    *line = start;
+    if (start == end || *start == '#' || *start == ';') return 0;
+    name_end = (const char *)memchr(start, '=', (size_t)(end - start));
+    if (!name_end) return 0;
+    while (name_end > start && isspace((unsigned char)name_end[-1])) name_end--;
+    return (size_t)(name_end - start);
+}
+
+static int same_name(const char *left, const char *right, size_t length) {
+    for (size_t i = 0; i < length; i++)
+        if (tolower((unsigned char)left[i]) != tolower((unsigned char)right[i])) return 0;
+    return 1;
+}
+
+/* The player's file with the new values: comments, empty lines and the order stay. Both texts are
+ * valid configs, so no setting is there twice. Free the result. */
+static char *merge_config(const char *old, const char *fresh) {
+    static const char kHeader[] = "# PSP recomp graphics config v";
+    const char *eol = strstr(old, "\r\n") ? "\r\n" : "\n";
+    size_t skip = byte_order_mark(old), used = 0;
+    unsigned written = 0;
+    char *out = (char *)malloc(2u * (strlen(old) + strlen(fresh)) + 16u);
+    if (!out) return NULL;
+    memcpy(out, old, skip);
+    used = skip;
+    for (int pass = 0; pass < 2; pass++) { /* the lines of the file, then settings it lacks */
+        const char *line = pass ? fresh : old + skip;
+        for (unsigned bit = 1u; *line; bit <<= 1) {
+            size_t length = strcspn(line, "\r\n"), breaks = strspn(line + length, "\r\n");
+            const char *text = line, *from = line;
+            size_t from_length = length, name_length = setting_name(&text, length);
+            int header = !strncmp(line, kHeader, sizeof(kHeader) - 1u);
+            if (!pass && (name_length || header)) {
+                unsigned fresh_bit = 1u;
+                for (const char *other = fresh; *other; fresh_bit <<= 1) {
+                    size_t other_length = strcspn(other, "\r\n");
+                    const char *other_text = other;
+                    size_t other_name = setting_name(&other_text, other_length);
+                    if (header ? !strncmp(other, kHeader, sizeof(kHeader) - 1u)
+                               : other_name == name_length &&
+                                     same_name(other_text, text, name_length)) {
+                        from = other;
+                        from_length = other_length;
+                        written |= fresh_bit;
+                        break;
+                    }
+                    other += other_length + strspn(other + other_length, "\r\n");
+                }
+            }
+            if (!pass || (name_length && !(written & bit))) {
+                memcpy(out + used, from, from_length);
+                used += from_length;
+                if (pass || !breaks) {
+                    memcpy(out + used, eol, strlen(eol));
+                    used += strlen(eol);
+                } else {
+                    memcpy(out + used, line + length, breaks);
+                    used += breaks;
+                }
+            }
+            line += length + breaks;
+        }
+    }
+    out[used] = 0;
+    return out;
+}
+
 int sr_graphics_config_save(
     const SrGraphicsConfig *config, char *error, size_t error_size) {
     char temporary[1100];
+    char fresh[2048];
+    char *old;
+    char *merged = NULL;
     const char *renderer;
     const char *quality;
     const char *anti_aliasing;
@@ -1024,15 +1151,8 @@ int sr_graphics_config_save(
             "temporary graphics config path is too long", NULL);
         return 0;
     }
-    file = fopen(temporary, "wb");
-    if (!file) {
-        set_error(
-            error, error_size, 0,
-            "cannot create temporary graphics config", temporary);
-        return 0;
-    }
-    ok = fprintf(
-            file,
+    length = snprintf(
+        fresh, sizeof(fresh),
         "# PSP recomp graphics config v8\n"
         "renderer = %s\n"
         "quality = %s\n"
@@ -1071,8 +1191,28 @@ int sr_graphics_config_save(
         input_mode,
         config->turn_speed,
         config->pace[SR_PACE_MOVE], config->pace[SR_PACE_CUTIN],
-        config->pace[SR_PACE_CAMERA], config->pace[SR_PACE_WAIT]) > 0 &&
-         sr_file_commit(file);
+        config->pace[SR_PACE_CAMERA], config->pace[SR_PACE_WAIT]);
+    if (length < 0 || (size_t)length >= sizeof(fresh)) {
+        set_error(error, error_size, 0, "graphics config is too long", NULL);
+        return 0;
+    }
+    old = read_config(s_config_path, NULL, 0);
+    if (old) {
+        SrGraphicsConfig parsed;
+        sr_graphics_config_defaults(&parsed);
+        if (sr_graphics_config_parse(&parsed, old, NULL, 0)) merged = merge_config(old, fresh);
+        free(old);
+    }
+    file = fopen(temporary, "wb");
+    if (!file) {
+        free(merged);
+        set_error(
+            error, error_size, 0,
+            "cannot create temporary graphics config", temporary);
+        return 0;
+    }
+    ok = fputs(merged ? merged : fresh, file) >= 0 && sr_file_commit(file);
+    free(merged);
     if (fclose(file) != 0) ok = 0;
     if (!ok) {
         sr_file_remove(temporary);

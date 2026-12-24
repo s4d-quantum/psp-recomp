@@ -90,6 +90,67 @@ static void test_auto_quality(void) {
         SR_GRAPHICS_AUTO_PROFILE_REFERENCE);
 }
 
+/* What saving makes of a file that says `before`. */
+static int saves_as(const char *path, const char *before, const char *after) {
+    char text[4096], error[256];
+    SrGraphicsConfig config;
+    FILE *file = fopen(path, "wb");
+    if (!file || fputs(before, file) < 0 || fclose(file) != 0) return 0;
+    sr_graphics_config_defaults(&config);
+    config.renderer = SR_GRAPHICS_RENDERER_VULKAN;
+    config.turn_speed = 3;
+    if (!sr_graphics_config_save(&config, error, sizeof(error))) return 0;
+    file = fopen(path, "rb");
+    if (!file) return 0;
+    text[fread(text, 1, sizeof(text) - 1u, file)] = 0;
+    fclose(file);
+    if (!sr_graphics_config_parse(&config, text, error, sizeof(error)) ||
+        config.renderer != SR_GRAPHICS_RENDERER_VULKAN || config.turn_speed != 3) {
+        fprintf(stderr, "%s\n", error);
+        return 0;
+    }
+    if (strncmp(text, after, strlen(after)) == 0) return 1;
+    fprintf(stderr, "saved as:\n%s\n", text);
+    return 0;
+}
+
+static void test_save_keeps_comments(const char *path) {
+    check_true("comments and order stay", saves_as(
+        path,
+        "# PSP recomp graphics config v1\n\n# mine\nTurn_Speed=2\n\n  ; two\nrenderer = d3d12",
+        "# PSP recomp graphics config v8\n\n# mine\nturn_speed = 3\n\n  ; two\nrenderer = vk\n"
+        "quality = "));
+    check_true("line ends and the byte order mark stay", saves_as(
+        path, "\xef\xbb\xbf# mine\r\nturn_speed = 2\r\n",
+        "\xef\xbb\xbf# mine\r\nturn_speed = 3\r\nrenderer = vk\r\nquality = "));
+    check_true("a file that is not valid is replaced", saves_as(
+        path, "# mine\nbroken\n", "# PSP recomp graphics config v8\nrenderer = vk\nquality = "));
+    check_true("an empty file", saves_as(path, "", "renderer = vk\nquality = "));
+}
+
+static void test_features(void) {
+    SrGraphicsConfig config;
+    char error[256];
+    sr_graphics_config_defaults(&config);
+    config.aspect_mode = SR_GRAPHICS_ASPECT_16_9;
+    config.ui_scale = 1.5f;
+    config.ui_scale_mode = SR_GRAPHICS_UI_SCALE_INTEGER;
+    config.turn_speed = 4;
+    check_true("set_live", sr_graphics_config_set_live(&config, error, sizeof(error)));
+    check_u32("all by default", sr_graphics_features(), SR_GRAPHICS_FEATURE_ALL);
+    sr_graphics_set_features("test", 0u);
+    check_u32("no wide picture", (uint32_t)sr_graphics_effective_aspect(),
+              SR_GRAPHICS_ASPECT_NATIVE);
+    check_true("no UI scale", sr_graphics_effective_ui_scale() == 1.0f &&
+               sr_graphics_effective_ui_scale_mode() == SR_GRAPHICS_UI_SCALE_AUTO);
+    check_u32("speed is not the renderer's", sr_graphics_effective_turn_speed(), 4);
+    check_u32("the setting itself stays", (uint32_t)sr_graphics_config_get()->aspect_mode,
+              SR_GRAPHICS_ASPECT_16_9);
+    sr_graphics_set_features("test", SR_GRAPHICS_FEATURE_ASPECT);
+    check_u32("wide picture", (uint32_t)sr_graphics_effective_aspect(), SR_GRAPHICS_ASPECT_16_9);
+    sr_graphics_set_features("test", SR_GRAPHICS_FEATURE_ALL);
+}
+
 int main(void) {
     SrGraphicsConfig config;
     char error[256];
@@ -608,6 +669,8 @@ int main(void) {
     check_true(
         "clear scale override",
         sr_test_set_env("SR_D3D12_SCALE", NULL));
+    test_save_keeps_comments(config_path);
+    test_features();
     remove(config_path);
     test_auto_quality();
 

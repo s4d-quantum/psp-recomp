@@ -75,6 +75,16 @@ enum SrGraphicsInputMode {
     SR_GRAPHICS_INPUT_MOUSE_KEYBOARD,
 };
 
+/* What the renderer and its window in use can do beyond the plain picture. */
+enum SrGraphicsFeature {
+    SR_GRAPHICS_FEATURE_ASPECT = 1u,
+    SR_GRAPHICS_FEATURE_UI_SCALE = 2u,
+    SR_GRAPHICS_FEATURE_UI_LAYER = 4u,
+    SR_GRAPHICS_FEATURE_POST_CHAIN = 8u,
+    SR_GRAPHICS_FEATURE_OVERLAY = 16u,
+    SR_GRAPHICS_FEATURE_ALL = 31u,
+};
+
 typedef struct SrGraphicsConfig {
     int renderer;
     int quality_mode;
@@ -129,6 +139,12 @@ int sr_graphics_config_init(void);
 int sr_graphics_config_first_run(void);
 const SrGraphicsConfig *sr_graphics_config_get(void);
 const char *sr_graphics_config_path(void);
+/* Call once the renderer is known. A setting it has no support for then has its neutral
+ * effective value, and the log says so. Until then everything counts as supported. */
+void sr_graphics_set_features(const char *renderer, unsigned features);
+unsigned sr_graphics_features(void);
+/* For a window without the F1 settings: says so in the log, the first time F1 is pressed. */
+void sr_graphics_note_no_overlay(void);
 const char *sr_graphics_renderer_name(int renderer);
 const char *sr_graphics_quality_name(int quality_mode);
 const char *sr_graphics_auto_profile_name(int profile);
