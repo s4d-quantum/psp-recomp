@@ -40,6 +40,7 @@ enum {
     SETTING_AIM_INVERT_X,
     SETTING_AIM_INVERT_Y,
     SETTING_POINTER_ENABLED,
+    SETTING_BUTTON_NAMES,
 };
 
 #define PSP_CTRL_UP 0x0010u
@@ -98,6 +99,13 @@ static const NameValue s_mouse_names[] = {
     {"middle", SR_MOUSE_MIDDLE},
     {"x1", SR_MOUSE_X1},
     {"x2", SR_MOUSE_X2},
+};
+
+static const NameValue s_style_names[] = {
+    {"auto", SR_INPUT_STYLE_AUTO},
+    {"xbox", SR_INPUT_STYLE_XBOX},
+    {"playstation", SR_INPUT_STYLE_PLAYSTATION},
+    {"nintendo", SR_INPUT_STYLE_NINTENDO},
 };
 
 static SrInputConfig s_config;
@@ -505,6 +513,8 @@ int sr_input_config_parse(
             setting = SETTING_AIM_INVERT_Y;
         } else if (text_equal(name, "pointer.enabled")) {
             setting = SETTING_POINTER_ENABLED;
+        } else if (text_equal(name, "button_names")) {
+            setting = SETTING_BUTTON_NAMES;
         }
         if (setting < 0) {
             set_error(error, error_size, line_number, "unknown setting", name);
@@ -521,6 +531,16 @@ int sr_input_config_parse(
                     binding, value, binding_type,
                     line_number, error, error_size))
                 return 0;
+        } else if (setting == SETTING_BUTTON_NAMES) {
+            int style = find_name(
+                s_style_names, sizeof(s_style_names) / sizeof(s_style_names[0]), value);
+            if (style < 0) {
+                set_error(
+                    error, error_size, line_number,
+                    "expected auto, xbox, playstation or nintendo", value);
+                return 0;
+            }
+            config->button_style = style;
         } else if (
             text_equal(name, "analog.invert_y") ||
             text_equal(name, "twin_stick.enabled") ||
@@ -888,11 +908,14 @@ static int write_config(FILE *file, const SrInputConfig *config) {
             "analog.curve = %.6g\n"
             "analog.invert_y = %s\n"
             "# Mouse moves the game's own cursors; left and right buttons are then OK and cancel\n"
-            "pointer.enabled = %s\n",
+            "pointer.enabled = %s\n"
+            "# Names of the controller's buttons on screen: auto, xbox, playstation or nintendo\n"
+            "button_names = %s\n",
             config->deadzone,
             config->curve,
             config->invert_y ? "true" : "false",
-            config->pointer_enabled ? "true" : "false") <= 0) {
+            config->pointer_enabled ? "true" : "false",
+            s_style_names[config->button_style].name) <= 0) {
         return 0;
     }
 #if SR_ENABLE_KZL_TWIN_STICK
@@ -1032,7 +1055,8 @@ static int is_default_config(const SrInputConfig *config) {
            config->aim_curve == defaults.aim_curve &&
            config->aim_invert_x == defaults.aim_invert_x &&
            config->aim_invert_y == defaults.aim_invert_y &&
-           config->pointer_enabled == defaults.pointer_enabled;
+           config->pointer_enabled == defaults.pointer_enabled &&
+           config->button_style == defaults.button_style;
 }
 
 int sr_input_init(void) {

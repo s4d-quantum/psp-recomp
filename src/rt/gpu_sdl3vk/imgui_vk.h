@@ -1,12 +1,14 @@
 #ifndef SR_SDL3VK_IMGUI_VK_H
 #define SR_SDL3VK_IMGUI_VK_H
 
+#include "../input_bind.h"
 #include "../save_host.h"
 #include "../save_picker.h"
 #include "../settings_overlay_state.h"
 
 #include <SDL3/SDL.h>
 #include <stdint.h>
+#include <string.h>
 #include <vulkan/vulkan.h>
 
 #ifdef __cplusplus
@@ -31,6 +33,9 @@ typedef struct SrVkImguiFrameInfo {
     int smaa_supported;
     int post_supported;
     int gamepad_connected;
+    const char *gamepad_name;
+    const SrInputConfig *input;     /* the bindings in use */
+    const SrInputCapture *rebind;   /* active while waiting for a press */
     int is_fullscreen;
     int can_save_config;
     uint32_t swap_width;
@@ -50,6 +55,10 @@ typedef struct SrVkImguiActions {
     int reset_requested;
     int toggle_fullscreen;
     int close_requested;
+    int input_changed;      /* use and save input */
+    SrInputConfig input;
+    SrInputCapture rebind;  /* active: start this capture */
+    int collect_diagnostics;
     int saves_select;   /* index + 1 */
     int saves_restore;  /* backup index + 1 */
     int picker_choose;  /* index + 1 */
@@ -69,6 +78,8 @@ int sr_vk_imgui_is_initialized(void);
 void sr_vk_imgui_process_event(const SDL_Event *event);
 int sr_vk_imgui_want_capture_keyboard(void);
 int sr_vk_imgui_want_capture_mouse(void);
+/* The controller that moves through the settings, or NULL. */
+void sr_vk_imgui_set_gamepad(SDL_Gamepad *pad);
 void sr_vk_imgui_release_swapchain(void);
 int sr_vk_imgui_rebuild_swapchain(
     VkFormat swap_format, VkExtent2D swap_extent,
@@ -88,6 +99,7 @@ static inline int sr_vk_imgui_is_initialized(void) { return 0; }
 static inline void sr_vk_imgui_process_event(const SDL_Event *event) { (void)event; }
 static inline int sr_vk_imgui_want_capture_keyboard(void) { return 0; }
 static inline int sr_vk_imgui_want_capture_mouse(void) { return 0; }
+static inline void sr_vk_imgui_set_gamepad(SDL_Gamepad *pad) { (void)pad; }
 static inline void sr_vk_imgui_release_swapchain(void) {}
 static inline int sr_vk_imgui_rebuild_swapchain(
     VkFormat swap_format, VkExtent2D swap_extent,
@@ -104,8 +116,7 @@ static inline int sr_vk_imgui_build_frame(
     (void)state;
     (void)info;
     if (actions) {
-        const SrVkImguiActions none = {0};
-        *actions = none;
+        memset(actions, 0, sizeof(*actions));
     }
     return 0;
 }

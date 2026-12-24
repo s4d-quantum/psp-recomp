@@ -23,6 +23,7 @@ struct ImguiVkState {
     VkImageView views[kMaxSwapImages] = {};
     VkFramebuffer framebuffers[kMaxSwapImages] = {};
     uint32_t image_count = 0;
+    SDL_Gamepad *gamepad = nullptr;
     SrVkImguiStats stats = {};
 };
 
@@ -247,6 +248,123 @@ void build_saves(const SrSaveView &view, SrVkImguiActions *actions) {
             "%s", view.status);
 }
 
+// One cell of the button table. A click offers to replace, add to or clear the binding.
+void build_binding(
+    const SrVkImguiFrameInfo *info, SrInputDevice device, int row, SrVkImguiActions *actions) {
+    const bool waiting = info->rebind->active && info->rebind->device == device &&
+        info->rebind->row == row;
+    char label[96];
+    ImGui::PushID(device * SR_INPUT_ROWS + row);
+    sr_input_binding_label(
+        info->input, device, row, sr_input_prompt_style(), label, sizeof(label));
+    if (waiting) snprintf(label, sizeof(label), "%s", "Press...");
+    strncat(label, "##binding", sizeof(label) - strlen(label) - 1);
+    if (waiting)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+    if (ImGui::Button(label, ImVec2(-1.0f, 0.0f))) ImGui::OpenPopup("change");
+    if (ImGui::CalcTextSize(label, nullptr, true).x > ImGui::GetItemRectSize().x &&
+        ImGui::IsItemHovered())
+        ImGui::SetTooltip("%.*s", static_cast<int>(strcspn(label, "#")), label);
+    if (waiting) ImGui::PopStyleColor();
+    if (ImGui::BeginPopup("change")) {
+        const bool replace = ImGui::Selectable("Replace");
+        const bool add = ImGui::Selectable("Add another");
+        if (replace || add) sr_input_capture_start(&actions->rebind, device, row, add);
+        if (ImGui::Selectable("Clear")) {
+            actions->input = *info->input;
+            sr_input_bind_clear(&actions->input, device, row);
+            actions->input_changed = 1;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+}
+
+void build_controls(const SrVkImguiFrameInfo *info, SrVkImguiActions *actions) {
+    SrInputConfig edit = *info->input;
+    bool changed = false;
+
+    if (info->gamepad_connected)
+        ImGui::Text("Controller: %s", info->gamepad_name ? info->gamepad_name : "connected");
+    else
+        ImGui::TextUnformatted("Controller: none");
+    static const char *const kStyles[] = {"Automatic", "Xbox", "PlayStation", "Nintendo"};
+    changed |= ImGui::Combo("Button Names", &edit.button_style, kStyles, IM_ARRAYSIZE(kStyles));
+    bool pointer = edit.pointer_enabled != 0;
+    if (ImGui::Checkbox("Mouse moves the game's cursor", &pointer)) {
+        edit.pointer_enabled = pointer ? 1 : 0;
+        changed = true;
+    }
+    float deadzone = static_cast<float>(edit.deadzone);
+    ImGui::SliderFloat("Stick Dead Zone", &deadzone, 0.0f, 0.95f, "%.2f",
+                       ImGuiSliderFlags_AlwaysClamp);
+    static float moved_deadzone;
+    if (ImGui::IsItemActive()) moved_deadzone = deadzone;
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        edit.deadzone = moved_deadzone;
+        changed = true;
+    }
+
+    if (ImGui::TreeNode("Buttons")) {
+        if (info->rebind->active)
+            ImGui::TextUnformatted(
+                info->rebind->value ? "Let go of the button."
+                : info->rebind->device == SR_INPUT_GAMEPAD ? "Press a controller button. Esc: cancel."
+                : info->rebind->device == SR_INPUT_MOUSE ? "Press a mouse button. Esc: cancel."
+                                                         : "Press a key. Esc: cancel.");
+        else
+            ImGui::TextDisabled("Choose a button to change it.");
+        ImGui::BeginDisabled(info->rebind->active != 0);
+        if (ImGui::BeginTable(
+                "##bindings", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame)) {
+            /* Plain text: TableHeadersRow makes headers the D-pad would stop at. */
+            ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+            static const char *const kTitles[] = {"PSP", "Controller", "Keyboard", "Mouse"};
+            for (const char *title : kTitles) {
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(title);
+            }
+            static const SrInputDevice kColumns[] = {
+                SR_INPUT_GAMEPAD, SR_INPUT_KEYBOARD, SR_INPUT_MOUSE,
+            };
+            for (int row = 0; row < SR_INPUT_ROWS; row++) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(sr_input_row_label(row));
+                for (SrInputDevice device : kColumns) {
+                    ImGui::TableNextColumn();
+                    if (row < SR_INPUT_ACTIONS || device == SR_INPUT_KEYBOARD)
+                        build_binding(info, device, row, actions);
+                    else if (device == SR_INPUT_GAMEPAD)
+                        ImGui::TextDisabled("Left Stick");
+                }
+            }
+            ImGui::EndTable();
+        }
+        if (ImGui::Button("Swap Circle and Cross")) {
+            sr_input_bind_swap_confirm(&edit);
+            changed = true;
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("For the controller. The game confirms with Circle.");
+        ImGui::SameLine();
+        if (ImGui::Button("Reset Buttons")) {
+            for (int device = 0; device < SR_INPUT_DEVICES; device++)
+                sr_input_bind_defaults(&edit, static_cast<SrInputDevice>(device));
+            changed = true;
+        }
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+    if (changed) {
+        actions->input = edit;
+        actions->input_changed = 1;
+    }
+    if (info->input_config_path && info->input_config_path[0])
+        ImGui::TextDisabled("%s", info->input_config_path);
+}
+
 void build_settings(
     SrSettingsOverlayState *state, const SrVkImguiFrameInfo *info, SrVkImguiActions *actions) {
     ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_FirstUseEver);
@@ -458,18 +576,30 @@ void build_settings(
                     kInputModeLabels, IM_ARRAYSIZE(kInputModeLabels))) {
                 actions->live_changed = 1;
             }
-            ImGui::Text("Gamepad: %s", info->gamepad_connected ? "Connected" : "Not connected");
-            if (info->input_config_path && info->input_config_path[0]) {
-                ImGui::TextDisabled("input.ini: %s", info->input_config_path);
-            }
+            if (info->input && info->rebind) build_controls(info, actions);
         }
 
         // 5. Saves
         if (info->saves && ImGui::CollapsingHeader("Saves")) build_saves(*info->saves, actions);
 
+        // 6. Help
+        if (ImGui::CollapsingHeader("Problems?")) {
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
+            ImGui::TextUnformatted(
+                "Collects the logs, your settings and a description of this computer in one zip "
+                "file for a bug report. It has no saves, pictures or game files in it.");
+            ImGui::PopTextWrapPos();
+            static int collected;   /* frames since; the footer may be out of view */
+            if (ImGui::Button("Collect Diagnostics")) actions->collect_diagnostics = collected = 1;
+            if (collected && state->status_message[0]) {
+                ImGui::TextWrapped("%s", state->status_message);
+                if (++collected == 3) ImGui::SetScrollHereY(1.0f);
+            }
+        }
+
         ImGui::Separator();
 
-        // 6. Footer
+        // 7. Footer
         if (state->restart_required) {
             ImGui::TextColored(
                 ImVec4(0.95f, 0.80f, 0.25f, 1.0f),
@@ -479,7 +609,9 @@ void build_settings(
             ImVec4 color = state->status_is_error
                 ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
                 : ImVec4(0.45f, 0.90f, 0.55f, 1.0f);
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
             ImGui::TextColored(color, "%s", state->status_message);
+            ImGui::PopTextWrapPos();
         }
 
         ImGui::BeginDisabled(!info->can_save_config);
@@ -536,8 +668,9 @@ void build_save_picker(const SrSavePicker &picker, SrVkImguiActions *actions) {
         const float line = ImGui::GetTextLineHeightWithSpacing();
         const char *const verb = picker.kind == SR_SAVE_PICKER_SAVE ? "Save"
             : picker.kind == SR_SAVE_PICKER_DELETE ? "Delete" : "Load";
-        const char *const confirm = picker.confirm_button == 0x2000u ? "Circle" : "Cross";
-        const char *const cancel = picker.confirm_button == 0x2000u ? "Cross" : "Circle";
+        const bool circle = picker.confirm_button == 0x2000u;
+        const char *const confirm = sr_input_prompt(circle ? SR_INPUT_CIRCLE : SR_INPUT_CROSS);
+        const char *const cancel = sr_input_prompt(circle ? SR_INPUT_CROSS : SR_INPUT_CIRCLE);
         ImGui::Text("%s Game", verb);
         ImGui::Separator();
 
@@ -654,7 +787,7 @@ int sr_vk_imgui_init(const SrVkImguiInitInfo *info) {
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     apply_tactical_theme();
 
     if (!ImGui_ImplSDL3_InitForVulkan(info->window)) {
@@ -710,6 +843,15 @@ int sr_vk_imgui_want_capture_keyboard(void) {
 int sr_vk_imgui_want_capture_mouse(void) {
     if (!g_state.initialized) return 0;
     return ImGui::GetIO().WantCaptureMouse ? 1 : 0;
+}
+
+void sr_vk_imgui_set_gamepad(SDL_Gamepad *pad) {
+    if (!g_state.sdl3_initialized || pad == g_state.gamepad) return;
+    g_state.gamepad = pad;
+    ImGui_ImplSDL3_SetGamepadMode(
+        ImGui_ImplSDL3_GamepadMode_Manual, &g_state.gamepad, pad ? 1 : 0);
+    // Without a controller the backend reports no releases, and a held button would stay down.
+    if (!pad) ImGui::GetIO().ClearInputKeys();
 }
 
 void sr_vk_imgui_release_swapchain(void) {
@@ -798,6 +940,7 @@ void sr_vk_imgui_shutdown(void) {
     if (g_state.sdl3_initialized) {
         ImGui_ImplSDL3_Shutdown();
         g_state.sdl3_initialized = false;
+        g_state.gamepad = nullptr;
     }
     if (g_state.context_created) {
         ImGui::DestroyContext();

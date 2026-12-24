@@ -79,6 +79,14 @@ enum SrInputMouse {
     SR_MOUSE_X2,
 };
 
+/* Which names controller buttons have on screen (button_names in input.ini). */
+enum SrInputStyle {
+    SR_INPUT_STYLE_AUTO,
+    SR_INPUT_STYLE_XBOX,
+    SR_INPUT_STYLE_PLAYSTATION,
+    SR_INPUT_STYLE_NINTENDO,
+};
+
 typedef struct SrInputBinding {
     int values[SR_INPUT_MAX_BINDINGS];
     int count;
@@ -115,6 +123,7 @@ typedef struct SrInputConfig {
     int aim_invert_x;
     int aim_invert_y;
     int pointer_enabled;   /* mouse drives the game's own cursors (pointer_input.h) */
+    int button_style;      /* SR_INPUT_STYLE_* */
 } SrInputConfig;
 
 typedef int (*SrInputDownFn)(void *context, int value);

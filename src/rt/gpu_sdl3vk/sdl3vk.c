@@ -24,6 +24,7 @@
 #include "present_cache.h"
 #include "present_layout.h"
 #include "../audio.h"
+#include "../diagnostics.h"
 #include "../host_lifecycle.h"
 #include "../input_config.h"
 #include "../input_sdl.h"
@@ -35,6 +36,7 @@
 #include "../savedata.h"
 #include "../settings_overlay_state.h"
 #include "../widescreen.h"
+#include "../settings_path.h"
 #include "../window_mode.h"
 
 #include <SDL3/SDL.h>
@@ -58,7 +60,9 @@
 #define VULKAN_PIPELINE_CACHE_SCHEMA 1u
 
 static SDL_Window      *s_win;
-static SDL_Gamepad     *s_pad;
+#define MAX_GAMEPADS 8
+static SDL_Gamepad     *s_pads[MAX_GAMEPADS];   /* every connected one */
+static SDL_Gamepad     *s_pad;                  /* the one used last */
 static VkInstance       s_inst;
 static VkSurfaceKHR     s_surf;
 static VkPhysicalDevice s_pdev;
@@ -104,6 +108,8 @@ static uint64_t         s_host_readback_bytes;
 static uint32_t s_buttons;
 static uint8_t  s_lx = 128, s_ly = 128;
 static int      s_pad_present;
+static int      s_pad_muted;       /* the settings had the pad: hidden from the game until let go */
+static SrInputCapture s_rebind;
 static SrVkPresentCache s_present_cache;
 static uint64_t s_present_reused;
 static int s_present_repeats;
@@ -578,30 +584,86 @@ static void apply_lifecycle_event(
         redraw);
 }
 
-static int open_gamepad(SDL_JoystickID id) {
+static void use_gamepad(SDL_Gamepad *pad) {
+    if (pad == s_pad) return;
+    s_pad = pad;
+    clear_input_state();
+    if (pad) sr_input_prompt_set_detected_style(sr_input_sdl_style(pad));
+    if (sr_vk_imgui_is_initialized()) sr_vk_imgui_set_gamepad(pad);
+}
+
+static void open_gamepad(SDL_JoystickID id) {
+    int slot = -1;
+    for (int i = MAX_GAMEPADS - 1; i >= 0; i--) {
+        if (!s_pads[i]) slot = i;
+        else if (SDL_GetGamepadID(s_pads[i]) == id) return;
+    }
+    if (slot < 0) return;
     SDL_Gamepad *pad = SDL_OpenGamepad(id);
     if (!pad) {
         fprintf(
             stderr, "sdl3vk: cannot open gamepad %u: %s\n",
             (unsigned)id, SDL_GetError());
-        return 0;
+        return;
     }
-    s_pad = pad;
-    const char *name = SDL_GetGamepadName(s_pad);
+    s_pads[slot] = pad;
+    const char *name = SDL_GetGamepadName(pad);
     fprintf(
-        stderr, "sdl3vk: gamepad connected: %s\n",
-        name ? name : "unnamed gamepad");
-    return 1;
+        stderr, "sdl3vk: gamepad connected: %s (usb %04x:%04x, %s buttons)\n",
+        name ? name : "unnamed gamepad",
+        SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad),
+        sr_input_style_name(sr_input_sdl_style(pad)));
+    if (!s_pad) use_gamepad(pad);
 }
 
-static void open_first_gamepad(void) {
-    if (s_pad) return;
+static void open_gamepads(void) {
     int count = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&count);
     if (!ids) return;
-    for (int i = 0; i < count && !s_pad; i++)
+    for (int i = 0; i < count; i++)
         open_gamepad(ids[i]);
     SDL_free(ids);
+}
+
+static void close_gamepad(SDL_JoystickID id) {
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        if (!s_pads[i] || SDL_GetGamepadID(s_pads[i]) != id) continue;
+        SDL_Gamepad *pad = s_pads[i];
+        s_pads[i] = NULL;
+        fprintf(stderr, "sdl3vk: gamepad disconnected\n");
+        if (pad == s_pad) {
+            SDL_Gamepad *next = NULL;
+            for (int other = 0; other < MAX_GAMEPADS && !next; other++) next = s_pads[other];
+            use_gamepad(next);
+        }
+        SDL_CloseGamepad(pad);
+    }
+}
+
+/* Whoever presses a button plays. */
+static void gamepad_pressed(SDL_JoystickID id) {
+    for (int i = 0; i < MAX_GAMEPADS; i++)
+        if (s_pads[i] && SDL_GetGamepadID(s_pads[i]) == id) use_gamepad(s_pads[i]);
+    sr_input_prompt_set_device(SR_INPUT_GAMEPAD);
+}
+
+/* SDL knows most controllers. A gamecontrollerdb.txt in the data folder, or beside the program,
+ * adds others or corrects them. */
+static void load_gamepad_mappings(void) {
+    static const char name[] = "gamecontrollerdb.txt";
+    char path[SR_PATH_MAX], error[256];
+    for (int own = 0; own < 2; own++) {
+        SDL_PathInfo info;
+        if (!(own ? sr_data_path(name, path, sizeof(path), error, sizeof(error))
+                  : sr_resource_path(name, path, sizeof(path), error, sizeof(error))) ||
+            !SDL_GetPathInfo(path, &info))
+            continue;
+        int added = SDL_AddGamepadMappingsFromFile(path);
+        if (added < 0)
+            fprintf(stderr, "sdl3vk: cannot read %s: %s\n", path, SDL_GetError());
+        else
+            fprintf(stderr, "sdl3vk: %d controller mapping(s) from %s\n", added, path);
+    }
 }
 
 /* ---- init --------------------------------------------------------------------------- */
@@ -643,6 +705,7 @@ int sdl3vk_init(const char *title) {
         fprintf(stderr, "sdl3vk: SDL_Init failed: %s\n", SDL_GetError());
         return 0;
     }
+    load_gamepad_mappings();
     s_win = SDL_CreateWindow(title ? title : "PSP Recomp",
                              PSP_W * 2, PSP_H * 2,
                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
@@ -990,7 +1053,7 @@ int sdl3vk_init(const char *title) {
 
     if (!create_swapchain()) return 0;
 
-    open_first_gamepad();
+    open_gamepads();
     Uint32 window_flags = SDL_GetWindowFlags(s_win);
     sr_host_lifecycle_init(
         &s_lifecycle,
@@ -1143,6 +1206,45 @@ static void pointer_motion(float window_x, float window_y) {
         u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f, u, v, rect.width, rect.height);
 }
 
+/* The right stick's click opens the settings from a controller, unless the player bound it. */
+static int opens_settings(const SDL_GamepadButtonEvent *event) {
+    const SrInputConfig *config = sr_input_config_get();
+    if (event->button != SDL_GAMEPAD_BUTTON_RIGHT_STICK || !config) return 0;
+    for (int row = 0; row < SR_INPUT_ACTIONS; row++)
+        for (int i = 0; i < config->gamepad[row].count; i++)
+            if (config->gamepad[row].values[i] == SR_PAD_RIGHT_STICK) return 0;
+    return 1;
+}
+
+/* The press that ends a capture becomes the new binding, in use and saved at once. */
+static void step_rebind(const bool *keys, Uint32 *mouse) {
+    SrInputConfig config;
+    char error[256], message[160];
+    int row = s_rebind.row, other, value;
+    SrInputDevice device = s_rebind.device;
+    if (device == SR_INPUT_GAMEPAD)
+        value = sr_input_capture_step(&s_rebind, s_pad ? sr_input_sdl_pad_down : NULL, s_pad);
+    else if (device == SR_INPUT_MOUSE)
+        value = sr_input_capture_step(&s_rebind, sr_input_sdl_mouse_down, mouse);
+    else
+        value = sr_input_capture_step(&s_rebind, sr_input_sdl_key_down, (void *)keys);
+    if (!value || !sr_input_config_get()) return;
+    config = *sr_input_config_get();
+    other = sr_input_bind(&config, device, row, value, s_rebind.add);
+    if (other == -2) {
+        sr_overlay_state_set_status(&s_overlay, 1, "This has as many bindings as it can hold");
+        return;
+    }
+    if (!sr_input_config_save(&config, error, sizeof(error))) {
+        sr_overlay_state_set_status(&s_overlay, 1, error);
+        return;
+    }
+    snprintf(message, sizeof(message), "%s is now %s%s%s", sr_input_row_label(row),
+             sr_input_value_label(device, value, sr_input_prompt_style()),
+             other >= 0 ? "; check " : "", other >= 0 ? sr_input_row_label(other) : "");
+    sr_overlay_state_set_status(&s_overlay, 0, message);
+}
+
 /* While the pointer drives the game, its two buttons must not also press bound pad buttons. */
 static int mouse_binding_down(void *context, int button) {
     if ((button == SR_MOUSE_LEFT || button == SR_MOUSE_RIGHT) && sr_pointer_active())
@@ -1172,7 +1274,8 @@ static void poll_input(int *quit, int *redraw) {
             : SR_HOST_SYSTEM_RESUME,
         redraw);
     while (SDL_PollEvent(&ev)) {
-        if (sr_vk_imgui_is_initialized() && (s_overlay.visible || sr_savedata_dialog())) {
+        if (sr_vk_imgui_is_initialized() && (s_overlay.visible || sr_savedata_dialog()) &&
+            !s_rebind.active) {
             sr_vk_imgui_process_event(&ev);
         }
         if ((ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST) ||
@@ -1194,6 +1297,11 @@ static void poll_input(int *quit, int *redraw) {
                 SR_HOST_SYSTEM_RESUME, redraw);
             break;
         case SDL_EVENT_KEY_DOWN:
+            if (s_rebind.active) {
+                if (ev.key.key == SDLK_ESCAPE) sr_input_capture_cancel(&s_rebind);
+                break;
+            }
+            sr_input_prompt_set_device(SR_INPUT_KEYBOARD);
             if (!ev.key.repeat && ev.key.key == SDLK_F1) {
                 toggle_settings_overlay();
                 *redraw = 1;
@@ -1225,6 +1333,7 @@ static void poll_input(int *quit, int *redraw) {
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             pointer_motion(ev.button.x, ev.button.y);
+            sr_input_prompt_set_device(SR_INPUT_MOUSE);
             if (ev.button.button == SDL_BUTTON_LEFT)
                 sr_pointer_host_press(SR_POINTER_LEFT);
             else if (ev.button.button == SDL_BUTTON_RIGHT)
@@ -1262,15 +1371,16 @@ static void poll_input(int *quit, int *redraw) {
             log_window_metrics("display changed");
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
-            if (!s_pad) open_gamepad(ev.gdevice.which);
+            open_gamepad(ev.gdevice.which);
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
-            if (s_pad && SDL_GetGamepadID(s_pad) == ev.gdevice.which) {
-                fprintf(stderr, "sdl3vk: gamepad disconnected\n");
-                SDL_CloseGamepad(s_pad);
-                s_pad = NULL;
-                clear_input_state();
-                open_first_gamepad();
+            close_gamepad(ev.gdevice.which);
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            gamepad_pressed(ev.gbutton.which);
+            if (!s_rebind.active && !sr_savedata_dialog() && opens_settings(&ev.gbutton)) {
+                toggle_settings_overlay();
+                *redraw = 1;
             }
             break;
         case SDL_EVENT_AUDIO_DEVICE_REMOVED:
@@ -1287,6 +1397,7 @@ static void poll_input(int *quit, int *redraw) {
     }
 
     s_pad_present = s_pad != NULL;
+    if (s_rebind.active && !s_overlay.visible) sr_input_capture_cancel(&s_rebind);
     if (!sr_host_lifecycle_input_active(&s_lifecycle)) {
         clear_input_state();
         return;
@@ -1299,25 +1410,33 @@ static void poll_input(int *quit, int *redraw) {
         &s_overlay, sr_vk_imgui_want_capture_mouse()) ||
         sr_savedata_dialog() != NULL; /* the slot list takes its clicks through ImGui */
     if (block_mouse) sr_pointer_host_clear();
+    if (s_overlay.visible) s_pad_muted = 1;
+    else if (s_pad_muted && !sr_input_any_down(
+                 SR_INPUT_GAMEPAD, s_pad ? sr_input_sdl_pad_down : NULL, s_pad))
+        s_pad_muted = 0;
+    if (s_rebind.active) step_rebind(k, &mouse);
+    if (sr_vk_imgui_is_initialized())
+        sr_vk_imgui_set_gamepad(s_overlay.visible && !s_rebind.active ? s_pad : NULL);
+    SDL_Gamepad *pad = s_pad_muted ? NULL : s_pad;
     s_buttons = sr_input_buttons(
         block_kb ? NULL : sr_input_sdl_key_down, (void *)k,
         block_mouse ? NULL : mouse_binding_down, &mouse,
-        s_pad ? sr_input_sdl_pad_down : NULL, s_pad);
+        pad ? sr_input_sdl_pad_down : NULL, pad);
     int key_x = 0, key_y = 0;
     if (!block_kb) {
         sr_input_keyboard_axis(
             sr_input_sdl_key_down, (void *)k, &key_x, &key_y);
     }
     int pad_x =
-        s_pad ? SDL_GetGamepadAxis(s_pad, SDL_GAMEPAD_AXIS_LEFTX) : 0;
+        pad ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) : 0;
     int pad_y =
-        s_pad ? SDL_GetGamepadAxis(s_pad, SDL_GAMEPAD_AXIS_LEFTY) : 0;
-    if (s_pad) {
+        pad ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY) : 0;
+    if (pad) {
         SrInputSticks sticks = {
             key_x || key_y ? key_x : pad_x,
             key_x || key_y ? key_y : pad_y,
-            SDL_GetGamepadAxis(s_pad, SDL_GAMEPAD_AXIS_RIGHTX),
-            SDL_GetGamepadAxis(s_pad, SDL_GAMEPAD_AXIS_RIGHTY),
+            SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX),
+            SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY),
         };
         s_buttons =
             sr_input_gamepad_sticks(s_buttons, &sticks, &s_lx, &s_ly);
@@ -1434,7 +1553,10 @@ static int present_common(
         SrVkImguiActions actions = {0};
         frame_info.smaa_supported = s_smaa_supported;
         frame_info.post_supported = s_post_supported;
+        frame_info.gamepad_name = s_pad ? SDL_GetGamepadName(s_pad) : NULL;
         frame_info.gamepad_connected = s_pad != NULL;
+        frame_info.input = sr_input_config_get();
+        frame_info.rebind = &s_rebind;
         frame_info.is_fullscreen =
             s_win && (SDL_GetWindowFlags(s_win) & SDL_WINDOW_FULLSCREEN) != 0;
         frame_info.can_save_config = cfg_path && cfg_path[0] != '\0';
@@ -1475,8 +1597,23 @@ static int present_common(
                     }
                 }
             }
+            if (actions.input_changed) {
+                char input_error[256];
+                if (sr_input_config_save(&actions.input, input_error, sizeof(input_error)))
+                    sr_overlay_state_set_status(&s_overlay, 0, "Saved to input.ini");
+                else
+                    sr_overlay_state_set_status(&s_overlay, 1, input_error);
+            }
+            if (actions.rebind.active) s_rebind = actions.rebind;
             if (actions.close_requested) {
                 sr_overlay_state_set_visible(&s_overlay, 0);
+            }
+            if (actions.collect_diagnostics) {
+                char file[SR_PATH_MAX], text[SR_PATH_MAX + 32], problem[256] = "";
+                int written = sr_diagnostics_write(
+                    NULL, file, sizeof(file), problem, sizeof(problem));
+                snprintf(text, sizeof(text), "%s%s", written ? "Wrote " : "", written ? file : problem);
+                sr_overlay_state_set_status(&s_overlay, !written, text);
             }
             if (actions.saves_select) sr_save_host_view_select(actions.saves_select - 1);
             if (actions.saves_restore) sr_save_host_view_restore(actions.saves_restore - 1);
@@ -1959,7 +2096,10 @@ void sdl3vk_shutdown(void) {
             destroy_debug(s_inst, s_debug_messenger, NULL);
     }
     if (s_inst)        vkDestroyInstance(s_inst, NULL);
-    if (s_pad)         SDL_CloseGamepad(s_pad);
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        if (s_pads[i]) SDL_CloseGamepad(s_pads[i]);
+        s_pads[i] = NULL;
+    }
     if (s_win)         SDL_DestroyWindow(s_win);
     s_pad = NULL;
     s_win = NULL;

@@ -1,6 +1,7 @@
 #ifndef PSP_RECOMP_INPUT_SDL_H
 #define PSP_RECOMP_INPUT_SDL_H
 
+#include "input_bind.h"
 #include "input_config.h"
 
 #include <SDL3/SDL.h>
@@ -44,6 +45,15 @@ static inline int sr_input_sdl_mouse_down(void *context, int button) {
     case SR_MOUSE_X1: return (state & SDL_BUTTON_X1MASK) != 0;
     case SR_MOUSE_X2: return (state & SDL_BUTTON_X2MASK) != 0;
     default: return 0;
+    }
+}
+
+/* Whose button names the controller has. */
+static inline int sr_input_sdl_style(SDL_Gamepad *pad) {
+    switch (SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_SOUTH)) {
+    case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return SR_INPUT_STYLE_PLAYSTATION;
+    case SDL_GAMEPAD_BUTTON_LABEL_B: return SR_INPUT_STYLE_NINTENDO;
+    default: return SR_INPUT_STYLE_XBOX;
     }
 }
 
