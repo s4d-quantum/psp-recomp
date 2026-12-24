@@ -38,6 +38,15 @@ Color, depth, destination snapshots, framebuffer feedback, block transfers,
 scissors, and presentation use the same configured internal-resolution scale.
 Only the visible scaled 480x272 area is copied to the swapchain.
 
+Above 1x, and in the separate UI pass, filtered 2D draws carry limits for their
+texture coordinates (`uv_limits.h`): the range that the same draw samples at
+480x272. Without them the outermost samples mix in a texel next to the drawn
+rectangle. The limits are a second vertex stream with its own build of
+`psp.vert` and `psp.frag` (`UV_LIMITS`). Nearest-filtered draws, 3D draws,
+framebuffer textures, lines, points and everything at 1x use the plain shaders.
+GPU expansion of through-mode sprites (opt-in) leaves draws with limits to the
+CPU path.
+
 `SR_VULKAN_SYNC_TEXTURE_DECODE=1` restores in-line CPU decode, while
 `SR_PERF_ALTERNATE=texdecode` alternates the selected optimized path and
 synchronous CPU decode at presentation boundaries. The normal optimized path
@@ -281,6 +290,7 @@ scaling with the Khronos validation layer.
   the last display for differential diagnostics.
 - `SR_VK_SCALE=1` through `8`: override the configured internal resolution
   for diagnostics and native-resolution pixel gates.
+- `SR_GPU_UV_LIMITS=0`: draw without the texture coordinate limits, to compare.
 - `SR_GPU_NORTT=1`: force framebuffer textures through materialization and
   software decode for alias diagnostics.
 - `SR_GPU_PSP_SAMPLER=0`: disable integer-quantized PSP texture filtering.

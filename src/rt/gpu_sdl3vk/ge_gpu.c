@@ -43,6 +43,7 @@
 #include "tnl_classes.h"
 #include "tnl_vertex_input.h"
 #include "upload_scale.h"
+#include "uv_limits.h"
 #include "../graphics_config.h"
 #include "../ge_tnl.h"
 #include "../perf_stats.h"
@@ -112,6 +113,12 @@ static const uint32_t k_texture_decode_comp_spv[] =
 static const uint32_t k_frag_spv[] =
 #include "psp_frag.inc"
 ;
+static const uint32_t k_uv_limits_vert_spv[] =
+#include "psp_uv_limits_vert.inc"
+;
+static const uint32_t k_uv_limits_frag_spv[] =
+#include "psp_uv_limits_frag.inc"
+;
 
 /* ---- captured vertex (must match psp.vert input layout) ------------------------------ */
 typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba; } GpuVert;
@@ -125,6 +132,7 @@ typedef struct {
     uint8_t cmask;                         /* VkColorComponentFlags */
     uint8_t manual;                        /* destination-aware shader path */
     uint8_t tnl;                           /* canonical/expanded vertex path */
+    uint8_t uv_limits;                     /* second vertex stream with GeVkUvLimits */
 } PipeKey;
 
 typedef struct {
@@ -140,6 +148,7 @@ typedef struct {
     uint32_t draw_serial;
     uint32_t first, count;
     float min_x, min_y, max_x, max_y;      /* of its vertices, in viewport units; NAN = unknown */
+    float texel_u, texel_v;                /* one stored texel in PSP texels (uv_limits) */
 } Batch;
 
 typedef struct {
@@ -242,16 +251,17 @@ static VkFence    s_fence;
 static VkRenderPass s_rp;
 
 static VkBuffer
-    s_vbuf, s_tnl_vbuf, s_tnl_ibuf, s_tnl_sbuf,
+    s_vbuf, s_uv_limits_buf, s_tnl_vbuf, s_tnl_ibuf, s_tnl_sbuf,
     s_tnl_clip_buf, s_tnl_validation_buf, s_xfer,
     s_tex_decode_job_buf, s_tex_decode_source_buf,
     s_tex_decode_clut_buf;
 static VkDeviceMemory
-    s_vbuf_m, s_tnl_vbuf_m, s_tnl_ibuf_m, s_tnl_sbuf_m,
+    s_vbuf_m, s_uv_limits_mem, s_tnl_vbuf_m, s_tnl_ibuf_m, s_tnl_sbuf_m,
     s_tnl_clip_mem, s_tnl_validation_mem, s_xfer_m,
     s_tex_decode_job_mem, s_tex_decode_source_mem,
     s_tex_decode_clut_mem;
 static GpuVert *s_vmap;
+static GeVkUvLimits *s_uv_limits_map;      /* per vertex of s_vbuf; set for uv_limits batches */
 static GeTnlVertex *s_tnl_vmap;
 static uint32_t *s_tnl_imap;
 static GeTnlGpuState *s_tnl_smap;
@@ -284,6 +294,7 @@ static VkShaderModule
     s_vs, s_tnl_vs, s_tnl_validation_vs,
     s_tnl_points_vs, s_tnl_sprites_vs,
     s_tnl_through_sprites_vs, s_fs,
+    s_uv_limits_vs, s_uv_limits_fs,
     s_tnl_transform_cs, s_tnl_triangles_cs,
     s_tex_decode_cs;
 static VkPipeline s_tnl_transform_pipeline, s_tnl_triangles_pipeline;
@@ -701,25 +712,29 @@ static VkPipeline pipe_create(const PipeKey *k) {
                 ? s_tnl_sprites_vs
                 : k->tnl == 4u
                     ? s_tnl_through_sprites_vs
-                    : s_vs;
+                    : k->uv_limits ? s_uv_limits_vs : s_vs;
     st[0].pName = "main";
-    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = s_fs; st[1].pName = "main";
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = k->uv_limits ? s_uv_limits_fs : s_fs; st[1].pName = "main";
 
-    VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
-    VkVertexInputAttributeDescription at[4] = {
+    VkVertexInputBindingDescription bind[2] = {
+        { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX },
+        { 1, sizeof(GeVkUvLimits), VK_VERTEX_INPUT_RATE_VERTEX },
+    };
+    VkVertexInputAttributeDescription at[5] = {
         { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
         { 3, 0, VK_FORMAT_R8G8B8A8_UINT,       28 },
+        { 4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
     };
     if (k->tnl == 1u) {
-        ge_vk_tnl_vertex_input_layout(&bind, at);
+        ge_vk_tnl_vertex_input_layout(&bind[0], at);
     }
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     if (k->tnl == 0u || k->tnl == 1u || k->tnl == 5u) {
-        vi.vertexBindingDescriptionCount = 1;
-        vi.pVertexBindingDescriptions = &bind;
-        vi.vertexAttributeDescriptionCount = 4;
+        vi.vertexBindingDescriptionCount = k->uv_limits ? 2 : 1;
+        vi.pVertexBindingDescriptions = bind;
+        vi.vertexAttributeDescriptionCount = k->uv_limits ? 5 : 4;
         vi.pVertexAttributeDescriptions = at;
     }
 
@@ -1504,7 +1519,6 @@ static int submit_pending_impl(void) {
 
     dispatch_tnl_preprocess();
 
-    VkDeviceSize zero = 0;
     VkDescriptorSet dst_set = s_ui_pass_recording ? s_ui->dst_set : s_dst_set;
     vkCmdBindDescriptorSets(
         s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout,
@@ -1575,10 +1589,12 @@ static int submit_pending_impl(void) {
         if (p != cur) { vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p); cur = p; }
         if (bound_tnl != (int)b->key.tnl) {
             if (b->key.tnl < 2u || b->key.tnl == 5u) {
-                VkBuffer vertex_buffer =
-                    b->key.tnl == 1u ? s_tnl_vbuf : s_vbuf;
+                VkBuffer vertex_buffers[2] = {
+                    b->key.tnl == 1u ? s_tnl_vbuf : s_vbuf, s_uv_limits_buf
+                };
+                VkDeviceSize offsets[2] = { 0, 0 };
                 vkCmdBindVertexBuffers(
-                    s_cmd, 0, 1, &vertex_buffer, &zero);
+                    s_cmd, 0, 2, vertex_buffers, offsets);
             }
             if (b->key.tnl == 1u || b->key.tnl == 5u)
                 vkCmdBindIndexBuffer(
@@ -2823,6 +2839,7 @@ fail:
 static int s_texrep_bound;
 /* Texel rectangle the bound replacement covers (its key's reach-bounded size, P1.2-T9). */
 static uint32_t s_texrep_key_w, s_texrep_key_h;
+static float s_texrep_texel_u, s_texrep_texel_v;   /* one of its texels in PSP texels */
 /* Per-SrTexRepBcFormat optimal-tiling support queried in gegpu_init. */
 static int s_bc_fmt_supported[4];
 
@@ -2969,6 +2986,8 @@ static VkDescriptorSet tex_get_impl(void) {
                 s_texrep_bound = 1;
                 s_texrep_key_w = kw;
                 s_texrep_key_h = kh;
+                s_texrep_texel_u = fminf(1.0f, (float)kw / (float)rep->width);
+                s_texrep_texel_v = fminf(1.0f, (float)kh / (float)rep->height);
                 return set;
             }
         }
@@ -3132,6 +3151,11 @@ static void put_vert_ui(float ux, float uy, float z, float rw, float u, float v,
     uint32_t cb = (uint32_t)(b < 0 ? 0 : b > 255 ? 255 : b);
     uint32_t ca = (uint32_t)(a < 0 ? 0 : a > 255 ? 255 : a);
     o->rgba = cr | (cg << 8) | (cb << 16) | (ca << 24);
+}
+
+/* Call before append() for the vertices just put, if the batch wants limits. */
+static void put_uv_limits(uint32_t first, GeVkUvLimits limits) {
+    for (uint32_t i = first; i < s_nverts; i++) s_uv_limits_map[i] = limits;
 }
 
 static int map_factor(
@@ -3339,6 +3363,18 @@ static int build_state(int persp, int sprite, Batch *b) {
     }
     b->pc.config[0] =
         (int32_t)((g->tex_func & 7u) | (flags << 8));
+    static int limit_uv = -1;              /* SR_GPU_UV_LIMITS=0: off, to compare */
+    if (limit_uv < 0) {
+        const char *setting = getenv("SR_GPU_UV_LIMITS");
+        limit_uv = !setting || strcmp(setting, "0") != 0;
+    }
+    if (limit_uv && !persp && textured &&
+        (s_render_scale > 1u || s_ui_pass_recording) &&
+        !(flags & (GE_VK_SHADER_NEAREST | GE_VK_SHADER_FRAMEBUFFER))) {
+        k->uv_limits = 1;
+        b->texel_u = s_texrep_bound ? s_texrep_texel_u : 1.0f / (float)s_texture_scale;
+        b->texel_v = s_texrep_bound ? s_texrep_texel_v : 1.0f / (float)s_texture_scale;
+    }
     return 1;
 }
 
@@ -3677,6 +3713,7 @@ static int hook_through_sprite_compact(
 
     Batch batch;
     if (!state_get(0, 1, &batch)) return 1;
+    if (batch.key.uv_limits) return 0;     /* only the CPU path writes limits */
     if (!begin_target()) {
         s_error = 1;
         return 1;
@@ -3751,13 +3788,24 @@ static int hook_tri_impl(
         sr_ui_layout_map_point(&ui_tx, A->x, A->y, &ax, &ay);
         sr_ui_layout_map_point(&ui_tx, B->x, B->y, &bx, &by);
         sr_ui_layout_map_point(&ui_tx, C->x, C->y, &cx, &cy);
-        put_vert_ui(ax, ay, A->z, A->rw, A->u, A->v, A->fog, ca->r, ca->g, ca->b, ca->a);
-        put_vert_ui(bx, by, B->z, B->rw, B->u, B->v, B->fog, cb->r, cb->g, cb->b, cb->a);
-        put_vert_ui(cx, cy, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a);
+        /* The shader adds half a texel for nearest (the GE's rounding). A draw meant for the
+         * linear filter must keep its coordinates when the integer UI mode replaces it. */
+        float shift =
+            s_ui_force_linear == 0 &&
+            ((s_ge->tex_filter & 1u) || ((s_ge->tex_filter >> 8) & 1u)) ? 0.5f : 0.0f;
+        put_vert_ui(ax, ay, A->z, A->rw, A->u - shift, A->v - shift, A->fog, ca->r, ca->g, ca->b, ca->a);
+        put_vert_ui(bx, by, B->z, B->rw, B->u - shift, B->v - shift, B->fog, cb->r, cb->g, cb->b, cb->a);
+        put_vert_ui(cx, cy, C->z, C->rw, C->u - shift, C->v - shift, C->fog, C->r, C->g, C->b, C->a);
     } else {
         put_vert(A->x, A->y, A->z, A->rw, A->u, A->v, A->fog, ca->r, ca->g, ca->b, ca->a);
         put_vert(B->x, B->y, B->z, B->rw, B->u, B->v, B->fog, cb->r, cb->g, cb->b, cb->a);
         put_vert(C->x, C->y, C->z, C->rw, C->u, C->v, C->fog, C->r, C->g, C->b, C->a);
+    }
+    if (b.key.uv_limits) {
+        const float x[3] = {A->x, B->x, C->x}, y[3] = {A->y, B->y, C->y};
+        const float u[3] = {A->u, B->u, C->u}, v[3] = {A->v, B->v, C->v};
+        put_uv_limits(
+            first, ge_vk_uv_limits_triangle(x, y, u, v, b.texel_u, b.texel_v));
     }
     append(&b, first, 3);
     s_cnt_tri++;
@@ -3831,6 +3879,9 @@ static int hook_sprite_impl(
         put_vert(xb, yb, z, 1.0f, ub, vb, fog, r, g, bb_, a);
         put_vert(xa, yb, z, 1.0f, ua, vb, fog, r, g, bb_, a);
     }
+    if (b.key.uv_limits)
+        put_uv_limits(
+            first, ge_vk_uv_limits_rect(u0, v0, u1, v1, uw, vw, b.texel_u, b.texel_v));
     append(&b, first, 6);
     s_cnt_spr++;
     return 1;
@@ -3890,6 +3941,7 @@ static int hook_line_impl(
         put_vert(bx + ex + nx, by + ey + ny, B->z, B->rw, B->u, B->v, B->fog, B->r, B->g, B->b, B->a);
         put_vert(bx + ex - nx, by + ey - ny, B->z, B->rw, B->u, B->v, B->fog, B->r, B->g, B->b, B->a);
     }
+    b.key.uv_limits = 0;
     append(&b, first, 6);
     s_cnt_line++;
     return 1;
@@ -3933,6 +3985,7 @@ static int hook_point_impl(const GeVtx *A, int persp) {
         put_vert(x0 + 1.0f, y0 + 1.0f, A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
         put_vert(x0,        y0 + 1.0f, A->z, A->rw, A->u, A->v, A->fog, A->r, A->g, A->b, A->a);
     }
+    b.key.uv_limits = 0;
     append(&b, first, 6);
     s_cnt_line++;
     return 1;
@@ -4239,6 +4292,10 @@ uint64_t gegpu_shader_hash(uint64_t hash) {
     hash = sr_vk_pipeline_cache_hash(
         hash, k_texture_decode_comp_spv,
         sizeof(k_texture_decode_comp_spv));
+    hash = sr_vk_pipeline_cache_hash(
+        hash, k_uv_limits_vert_spv, sizeof(k_uv_limits_vert_spv));
+    hash = sr_vk_pipeline_cache_hash(
+        hash, k_uv_limits_frag_spv, sizeof(k_uv_limits_frag_spv));
     return sr_vk_pipeline_cache_hash(
         hash, k_frag_spv, sizeof(k_frag_spv));
 }
@@ -4584,6 +4641,9 @@ static int gegpu_init(void) {
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                      &s_vbuf, &s_vbuf_m, (void **)&s_vmap)) return 0;
+    if (!make_buffer(
+            MAX_VERTS * sizeof(GeVkUvLimits), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+            &s_uv_limits_buf, &s_uv_limits_mem, (void **)&s_uv_limits_map)) return 0;
     if (!make_buffer(
             MAX_VERTS * sizeof(GeTnlVertex),
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
@@ -4949,6 +5009,10 @@ static int gegpu_init(void) {
         s_dev, &smc, NULL, &s_tnl_through_sprites_vs));
     smc.codeSize = sizeof(k_frag_spv); smc.pCode = k_frag_spv;
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs));
+    smc.codeSize = sizeof(k_uv_limits_vert_spv); smc.pCode = k_uv_limits_vert_spv;
+    VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_uv_limits_vs));
+    smc.codeSize = sizeof(k_uv_limits_frag_spv); smc.pCode = k_uv_limits_frag_spv;
+    VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_uv_limits_fs));
     if (s_tnl_preprocess_supported) {
         smc.codeSize = sizeof(k_tnl_transform_comp_spv);
         smc.pCode = k_tnl_transform_comp_spv;
@@ -5201,6 +5265,8 @@ static void gegpu_shutdown(void) {
         vkDestroyShaderModule(
             s_dev, s_tnl_through_sprites_vs, NULL);
     if (s_fs) vkDestroyShaderModule(s_dev, s_fs, NULL);
+    if (s_uv_limits_vs) vkDestroyShaderModule(s_dev, s_uv_limits_vs, NULL);
+    if (s_uv_limits_fs) vkDestroyShaderModule(s_dev, s_uv_limits_fs, NULL);
     if (s_tnl_transform_pipeline)
         vkDestroyPipeline(
             s_dev, s_tnl_transform_pipeline, NULL);
@@ -5288,6 +5354,8 @@ static void gegpu_shutdown(void) {
         vkDestroyRenderPass(s_dev, s_rp, NULL);
     if (s_vmap)
         vkUnmapMemory(s_dev, s_vbuf_m);
+    if (s_uv_limits_map)
+        vkUnmapMemory(s_dev, s_uv_limits_mem);
     if (s_tnl_vmap)
         vkUnmapMemory(s_dev, s_tnl_vbuf_m);
     if (s_tnl_imap)
@@ -5306,6 +5374,8 @@ static void gegpu_shutdown(void) {
         vkUnmapMemory(s_dev, s_tex_decode_clut_mem);
     if (s_vbuf)
         vkDestroyBuffer(s_dev, s_vbuf, NULL);
+    if (s_uv_limits_buf)
+        vkDestroyBuffer(s_dev, s_uv_limits_buf, NULL);
     if (s_tnl_vbuf)
         vkDestroyBuffer(s_dev, s_tnl_vbuf, NULL);
     if (s_tnl_ibuf)
@@ -5329,6 +5399,8 @@ static void gegpu_shutdown(void) {
             s_dev, s_upload_scale_image, NULL);
     if (s_vbuf_m)
         vkFreeMemory(s_dev, s_vbuf_m, NULL);
+    if (s_uv_limits_mem)
+        vkFreeMemory(s_dev, s_uv_limits_mem, NULL);
     if (s_tnl_vbuf_m)
         vkFreeMemory(s_dev, s_tnl_vbuf_m, NULL);
     if (s_tnl_ibuf_m)

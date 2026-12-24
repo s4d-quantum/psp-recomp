@@ -4,7 +4,9 @@
 #include "gpu_sdl3vk/present_layout.h"
 #include "gpu_sdl3vk/tnl_classes.h"
 #include "gpu_sdl3vk/upload_scale.h"
+#include "gpu_sdl3vk/uv_limits.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -544,6 +546,93 @@ static void test_destination_groups(void) {
     if (copies >= readers) fail("grouping saved no destination copies");
 }
 
+/* psp.frag's filter on one axis: the first texel and the weight, of 256, of the one after it. */
+static void filter_axis(float coordinate, int *base, int *weight) {
+    float position = coordinate - 0.5f;
+    *base = (int)floorf(position);
+    *weight = (int)((position - floorf(position)) * 256.0f);
+}
+
+/* Draws `pixels` PSP pixels, u from u0 to u1, `scale` samples each. Returns how many samples
+ * mix in a texel outside [first, last]. */
+static int stray_samples(
+    float u0, float u1, int pixels, int scale, int first, int last,
+    const GeVkUvLimits *limits) {
+    int stray = 0;
+    for (int i = 0; i < pixels * scale; i++) {
+        float u = u0 + (u1 - u0) * ((float)i + 0.5f) / (float)(pixels * scale);
+        int base, weight;
+        if (limits) u = fminf(fmaxf(u, limits->u0), limits->u1);
+        filter_axis(u, &base, &weight);
+        if (base < first || base + (weight != 0) > last) stray++;
+    }
+    return stray;
+}
+
+static void check_limits(
+    const char *name, GeVkUvLimits got, float u0, float v0, float u1, float v1) {
+    if (got.u0 != u0 || got.v0 != v0 || got.u1 != u1 || got.v1 != v1) {
+        fprintf(
+            stderr, "FAIL: %s: got (%g,%g)-(%g,%g), expected (%g,%g)-(%g,%g)\n",
+            name, got.u0, got.v0, got.u1, got.v1, u0, v0, u1, v1);
+        s_failures++;
+    }
+}
+
+/* A line of text drawn 1:1: 224 texels of a texture 256 wide whose rows are 224 long, so that
+ * texel 224 is not part of the picture. */
+static void test_uv_limits(void) {
+    const float x[4] = {183, 407, 407, 183}, y[4] = {85, 85, 101, 101};
+    const float u[4] = {0, 224, 224, 0}, v[4] = {0, 0, 16, 16};
+    GeVkUvLimits first = ge_vk_uv_limits_triangle(x, y, u, v, 1.0f, 1.0f);
+    const float x2[3] = {x[0], x[2], x[3]}, y2[3] = {y[0], y[2], y[3]};
+    const float u2[3] = {u[0], u[2], u[3]}, v2[3] = {v[0], v[2], v[3]};
+    check_limits("first triangle of a 1:1 quad", first, 0.5f, 0.5f, 223.5f, 15.5f);
+    check_limits(
+        "second triangle of a 1:1 quad",
+        ge_vk_uv_limits_triangle(x2, y2, u2, v2, 1.0f, 1.0f), 0.5f, 0.5f, 223.5f, 15.5f);
+    check_u32("strays at 1x", (uint32_t)stray_samples(0, 224, 224, 1, 0, 223, NULL), 0);
+    for (int scale = 2; scale <= 8; scale++) {
+        if (!stray_samples(0, 224, 224, scale, 0, 223, NULL))
+            fail("the unlimited draw should read outside its texels above 1x");
+        check_u32(
+            "strays with limits",
+            (uint32_t)stray_samples(0, 224, 224, scale, 0, 223, &first), 0);
+    }
+
+    check_limits(
+        "flipped sprite", ge_vk_uv_limits_rect(32, 16, 0, 0, -1, -1, 1, 1),
+        0.5f, 0.5f, 31.5f, 15.5f);
+    /* Enlarged: the outermost PSP pixel already samples nearer to the edge than half a texel. */
+    check_limits(
+        "enlarged sprite", ge_vk_uv_limits_rect(8, 8, 24, 24, 0.5f, 0.25f, 1, 1),
+        8.25f, 8.125f, 23.75f, 23.875f);
+    /* Reduced: half a texel is enough to stay inside; the picture is not cropped further. */
+    check_limits(
+        "reduced sprite", ge_vk_uv_limits_rect(0, 0, 64, 64, 4, 2, 1, 1),
+        0.5f, 0.5f, 63.5f, 63.5f);
+    /* A replacement four times as large keeps the detail of its own outer texels. */
+    check_limits(
+        "replaced texture", ge_vk_uv_limits_rect(0, 0, 128, 64, 1, 1, 0.25f, 0.5f),
+        0.125f, 0.25f, 127.875f, 63.75f);
+    /* One texel stretched over the draw: nothing to limit. */
+    check_limits(
+        "single texel", ge_vk_uv_limits_rect(3.5f, 3.5f, 3.5f, 3.5f, 0, 0, 1, 1),
+        3.5f, 3.5f, 3.5f, 3.5f);
+    check_limits(
+        "part of a texel", ge_vk_uv_limits_rect(3, 0, 3.5f, 8, 2, 1, 1, 1),
+        3.25f, 0.5f, 3.25f, 7.5f);
+    const float rx[3] = {0, 16, 0}, ry[3] = {0, 0, 32};
+    const float ru[3] = {0, 0, 32}, rv[3] = {16, 0, 16};
+    check_limits(
+        "quarter turn", ge_vk_uv_limits_triangle(rx, ry, ru, rv, 1, 1),
+        0.5f, 0.5f, 31.5f, 15.5f);
+    const float dx[3] = {4, 4, 4}, dy[3] = {0, 8, 16};
+    check_limits(
+        "degenerate triangle", ge_vk_uv_limits_triangle(dx, dy, ru, rv, 1, 1),
+        0.0f, 0.0f, 32.0f, 16.0f);
+}
+
 int main(void) {
     test_direct_classification();
     test_stencil_classification();
@@ -558,6 +647,7 @@ int main(void) {
     test_present_layout();
     test_upload_scale();
     test_tnl_classes();
+    test_uv_limits();
     if (s_failures) {
         fprintf(stderr, "%d Vulkan shader-state test(s) failed\n", s_failures);
         return 1;

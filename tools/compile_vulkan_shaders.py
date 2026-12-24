@@ -19,6 +19,7 @@ BACKEND_DIR = ROOT / "src" / "rt" / "gpu_sdl3vk"
 SHADER_DIR = BACKEND_DIR / "shaders"
 SHADERS = (
     ("psp.vert", "vert", "psp_vert.inc", ()),
+    ("psp.vert", "vert", "psp_uv_limits_vert.inc", ("UV_LIMITS=1",)),
     ("psp_tnl.vert", "vert", "psp_tnl_vert.inc", ()),
     (
         "psp_tnl.vert",
@@ -81,6 +82,7 @@ SHADERS = (
         (),
     ),
     ("psp.frag", "frag", "psp_frag.inc", ()),
+    ("psp.frag", "frag", "psp_uv_limits_frag.inc", ("UV_LIMITS=1",)),
     ("smaa.vert", "vert", "smaa_vert.inc", ()),
     ("smaa_edge.frag", "frag", "smaa_edge_frag.inc", ()),
     ("smaa_blend.frag", "frag", "smaa_blend_frag.inc", ()),

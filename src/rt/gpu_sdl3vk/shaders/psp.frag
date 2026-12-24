@@ -4,6 +4,9 @@ layout(location = 0) noperspective in vec2 v_uv;
 layout(location = 1) noperspective in float v_rw;
 layout(location = 2) noperspective in float v_fog;
 layout(location = 3) noperspective in vec4 v_color;
+#ifdef UV_LIMITS
+layout(location = 4) flat in vec4 v_uv_limits;
+#endif
 
 layout(location = 0) out vec4 o_color;
 
@@ -365,6 +368,9 @@ ivec4 shade_source(out int source_depth, out int flags) {
         if ((flags & FLAG_TEXTURE) != 0) {
             float rw = max(abs(v_rw), 1e-20);
             vec2 uv = v_uv / rw;
+#ifdef UV_LIMITS
+            uv = clamp(uv, v_uv_limits.xy, v_uv_limits.zw);
+#endif
             if ((flags & FLAG_NEAREST) != 0)
                 uv += vec2(0.5);
             vec2 shifted_uv = uv + vec2(texture_offset_psp());
@@ -379,7 +385,11 @@ ivec4 shade_source(out int source_depth, out int flags) {
                 vec2 t = shifted_uv - vec2(0.5);
                 vec2 ti = floor(t);
                 vec2 tf = t - ti;
+#ifdef UV_LIMITS       /* the limits must not make the slope 0 */
+                vec2 inv_fw = max(vec2(1.0) / max(fwidth(v_uv / rw), vec2(1e-4)), vec2(1.0));
+#else
                 vec2 inv_fw = max(vec2(1.0) / max(fwidth(shifted_uv), vec2(1e-4)), vec2(1.0));
+#endif
                 vec2 sharp_tf = clamp((tf - vec2(0.5)) * inv_fw + vec2(0.5), vec2(0.0), vec2(1.0));
                 texture_color = texture(
                     u_texture,
