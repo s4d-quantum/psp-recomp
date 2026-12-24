@@ -27,6 +27,7 @@ typedef struct SrPointerState {
     int moved;           /* moved since the previous sample */
     uint32_t presses;    /* SR_POINTER_* pressed since the previous sample */
     int wheel;           /* whole notches since the previous sample, positive = away from user */
+    uint32_t pad_reads;  /* times the game has read the pad so far */
 } SrPointerState;
 
 typedef uint32_t (*SrPointerHandler)(const SrPointerState *state, uint32_t buttons);
@@ -38,6 +39,8 @@ void sr_pointer_set_enabled(int enabled);
 int sr_pointer_active(void);
 /* True once the player has pressed a button or turned the wheel. */
 int sr_pointer_used(void);
+/* The game consumed the latched pad samples. */
+void sr_pointer_note_pad_read(void);
 
 void sr_pointer_host_motion(
     int inside, float u, float v, uint32_t frame_w, uint32_t frame_h);

@@ -57,6 +57,10 @@ int sr_pointer_used(void) {
     return s_used;
 }
 
+void sr_pointer_note_pad_read(void) {
+    s_state.pad_reads++;
+}
+
 void sr_pointer_host_motion(
     int inside, float u, float v, uint32_t frame_w, uint32_t frame_h) {
     s_state.inside = inside;

@@ -3191,7 +3191,10 @@ static uint32_t ctrl_fill_n(uint32_t buf, uint32_t nbufs, int negate, int peek) 
         MEM_W32(e + 4, field);
         MEM_W8(e + 8, smp.lx); MEM_W8(e + 9, smp.ly); MEM_W8(e + 10, 128); MEM_W8(e + 11, 128);
     }
-    if (!peek) s_ctrl_r = s_ctrl_w;                /* consume */
+    if (!peek) {
+        s_ctrl_r = s_ctrl_w;                       /* consume */
+        sr_pointer_note_pad_read();
+    }
     if (getenv("SR_INLOG")) {
         static unsigned long calls = 0;
         CtrlSample latest = s_ctrl_ring[(s_ctrl_w - 1 + CTRL_RING) % CTRL_RING];
