@@ -9,6 +9,10 @@
 #include <string.h>
 #include <windows.h>
 
+#ifndef SR_GAME_TITLE
+#define SR_GAME_TITLE "PSP Recomp"
+#endif
+
 #define IDC_SLOTS 1001
 #define IDC_DETAIL 1002
 #define ARM_TIMER 1u
@@ -181,14 +185,18 @@ static INT_PTR CALLBACK dialog_proc(HWND dialog, UINT message, WPARAM wparam, LP
 
 int sr_save_dialog_show(const SrSavePicker *picker) {
     SaveDialog state = {picker, 0};
-    EmptyDialogTemplate empty;
+    union {
+        EmptyDialogTemplate box;
+        DWORD align; /* Windows wants it so; the packed struct is not */
+    } empty;
     int choices = 0;
     for (int i = 0; i < picker->count; i++) choices += sr_save_picker_can_choose(picker, i);
     if (!choices) return SR_SAVE_DIALOG_UNAVAILABLE;
     memset(&empty, 0, sizeof(empty));
-    empty.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFOREGROUND;
+    empty.box.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFOREGROUND;
     INT_PTR result = DialogBoxIndirectParamW(
-        GetModuleHandleW(NULL), &empty.dialog, GetActiveWindow(), dialog_proc, (LPARAM)&state);
+        GetModuleHandleW(NULL), &empty.box.dialog, GetActiveWindow(), dialog_proc,
+        (LPARAM)&state);
     if (result >= RESULT_FIRST_ENTRY) return (int)(result - RESULT_FIRST_ENTRY);
     return result == RESULT_CANCELLED ? SR_SAVE_DIALOG_CANCELLED : SR_SAVE_DIALOG_UNAVAILABLE;
 }
