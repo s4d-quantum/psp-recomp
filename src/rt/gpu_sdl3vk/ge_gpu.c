@@ -135,6 +135,7 @@ typedef struct {
     VkDescriptorSet pset;
     int feedback;
     uint8_t preprocess;
+    uint8_t over_ui;                       /* not UI, drawn in the UI composite */
     uint32_t draw_serial;
     uint32_t first, count;
 } Batch;
@@ -204,9 +205,24 @@ typedef struct {
     uint64_t render_gen;                   /* bumped per submit that rendered into this */
     uint64_t clean_gen;                    /* render_gen when guest VRAM last matched */
     uint64_t present_gen;
-    int ui_composited;                     /* 1 when s_ui_img holds 3D+UI composite for this target */
+    struct UiComposite *ui;                /* 3D+UI composite of this target's frame, or NULL */
+    int ui_shown;                          /* that composite was presented: the frame is over */
     uint64_t ui_present_gen;
 } Target;
+
+/* Output-resolution colour and depth in which the 2D of one display buffer is drawn over its 3D.
+ * There is one for each display buffer: the game draws a frame while the other one is on screen. */
+typedef struct UiComposite {
+    VkImage img, dep_img, dst_color, dst_depth;
+    VkDeviceMemory mem, dep_mem, dst_color_mem, dst_depth_mem;
+    VkImageView view, dep_view, dst_color_view, dst_depth_view;
+    VkImageLayout layout, dep_layout, dst_color_layout, dst_depth_layout;
+    VkFramebuffer fb;
+    VkDescriptorSet dst_set;
+    uint32_t w, h;
+    Target *owner;
+} UiComposite;
+#define UI_COMPOSITES 2
 
 /* ---- backend state -------------------------------------------------------------------- */
 static int s_ready = 0;
@@ -292,22 +308,19 @@ static VkImageView s_dst_color_view, s_dst_depth_view;
 static VkImageLayout s_dst_color_layout, s_dst_depth_layout;
 static VkDescriptorSet s_dst_set;
 
-/* Output-resolution split UI composite target (lazily allocated when UI split is active). */
-static VkImage s_ui_img, s_ui_dep_img, s_ui_dst_color, s_ui_dst_depth, s_ui_rb_img;
-static VkDeviceMemory s_ui_mem, s_ui_dep_mem, s_ui_dst_color_mem, s_ui_dst_depth_mem, s_ui_rb_mem;
-static VkImageView s_ui_view, s_ui_dep_view, s_ui_dst_color_view, s_ui_dst_depth_view;
-static VkImageLayout s_ui_layout, s_ui_dep_layout, s_ui_dst_color_layout, s_ui_dst_depth_layout, s_ui_rb_layout;
-static VkFramebuffer s_ui_fb;
-static VkDescriptorSet s_ui_dst_set;
-static uint32_t s_ui_w, s_ui_h;
+/* Split UI composites (lazily allocated when the UI split is active). */
+static UiComposite s_ui_composites[UI_COMPOSITES];
+static UiComposite *s_ui = &s_ui_composites[0]; /* the one that the UI pass records into */
+static VkImage s_ui_rb_img;
+static VkDeviceMemory s_ui_rb_mem;
+static VkImageLayout s_ui_rb_layout;
+static int s_ui_depth_blit;      /* the depth format can be blitted */
 static uint32_t s_max_image_dim = 4096u;
 static int s_ui_pass_recording;
 static int s_ui_filter_override; /* SR_UI_FILTER_* */
 static int s_ui_force_linear;    /* -1 = use GE state, 0 = nearest, 1 = linear */
 static SrUiTransform s_ui_cur_tx;
-static int s_ui_cur_rule_index = -1;
 static int s_ui_cur_layer = SR_UI_LAYER_UI;
-static Target *s_ui_owner;       /* target whose 3D+UI composite s_ui_img holds */
 
 static PipeEnt s_pipes[MAX_PIPES];
 static int s_pipe_n = 0;
@@ -514,6 +527,14 @@ static int configure_render_scale(const SrGraphicsConfig *config) {
     }
     s_render_scale = scale;
     return 1;
+}
+
+static int depth_blit_supported(void) {
+    VkFormatProperties properties;
+    VkFormatFeatureFlags required =
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    vkGetPhysicalDeviceFormatProperties(s_pdev, VK_FORMAT_D16_UNORM, &properties);
+    return (properties.optimalTilingFeatures & required) == required;
 }
 
 static int upload_scale_supported(void) {
@@ -818,93 +839,85 @@ static VkDescriptorSet make_destination_descriptor(void) {
     return make_destination_descriptor_for(s_dst_color_view, s_dst_depth_view);
 }
 
-static void ui_target_destroy(void) {
-    if (!s_dev) return;
-    if (s_ui_fb) { vkDestroyFramebuffer(s_dev, s_ui_fb, NULL); s_ui_fb = VK_NULL_HANDLE; }
-    if (s_ui_dst_set) { vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &s_ui_dst_set); s_ui_dst_set = VK_NULL_HANDLE; }
-    if (s_ui_dst_color_view) { vkDestroyImageView(s_dev, s_ui_dst_color_view, NULL); s_ui_dst_color_view = VK_NULL_HANDLE; }
-    if (s_ui_dst_depth_view) { vkDestroyImageView(s_dev, s_ui_dst_depth_view, NULL); s_ui_dst_depth_view = VK_NULL_HANDLE; }
-    if (s_ui_dst_color) { vkDestroyImage(s_dev, s_ui_dst_color, NULL); s_ui_dst_color = VK_NULL_HANDLE; }
-    if (s_ui_dst_depth) { vkDestroyImage(s_dev, s_ui_dst_depth, NULL); s_ui_dst_depth = VK_NULL_HANDLE; }
-    if (s_ui_dst_color_mem) { vkFreeMemory(s_dev, s_ui_dst_color_mem, NULL); s_ui_dst_color_mem = VK_NULL_HANDLE; }
-    if (s_ui_dst_depth_mem) { vkFreeMemory(s_dev, s_ui_dst_depth_mem, NULL); s_ui_dst_depth_mem = VK_NULL_HANDLE; }
-    if (s_ui_view) { vkDestroyImageView(s_dev, s_ui_view, NULL); s_ui_view = VK_NULL_HANDLE; }
-    if (s_ui_dep_view) { vkDestroyImageView(s_dev, s_ui_dep_view, NULL); s_ui_dep_view = VK_NULL_HANDLE; }
-    if (s_ui_img) { vkDestroyImage(s_dev, s_ui_img, NULL); s_ui_img = VK_NULL_HANDLE; }
-    if (s_ui_dep_img) { vkDestroyImage(s_dev, s_ui_dep_img, NULL); s_ui_dep_img = VK_NULL_HANDLE; }
-    if (s_ui_mem) { vkFreeMemory(s_dev, s_ui_mem, NULL); s_ui_mem = VK_NULL_HANDLE; }
-    if (s_ui_dep_mem) { vkFreeMemory(s_dev, s_ui_dep_mem, NULL); s_ui_dep_mem = VK_NULL_HANDLE; }
-    s_ui_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_ui_dep_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_ui_dst_color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_ui_dst_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_ui_w = 0u;
-    s_ui_h = 0u;
-    s_ui_owner = NULL;
-    for (int i = 0; i < MAX_TGT; i++) {
-        s_tgts[i].ui_composited = 0;
-        s_tgts[i].ui_present_gen = 0u;
-    }
+static void ui_composite_release(Target *t) {
+    if (!t || !t->ui) return;
+    if (!t->ui_shown) sr_ui_layout_note_split_lost();
+    t->ui->owner = NULL;
+    t->ui = NULL;
 }
 
-static void ui_invalidate_target(Target *t) {
-    if (!t) return;
-    t->ui_composited = 0;
-    if (s_ui_owner == t) s_ui_owner = NULL;
+static void ui_composite_destroy(UiComposite *c) {
+    if (!s_dev) return;
+    ui_composite_release(c->owner);
+    if (c->fb) vkDestroyFramebuffer(s_dev, c->fb, NULL);
+    if (c->dst_set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &c->dst_set);
+    if (c->dst_color_view) vkDestroyImageView(s_dev, c->dst_color_view, NULL);
+    if (c->dst_depth_view) vkDestroyImageView(s_dev, c->dst_depth_view, NULL);
+    if (c->view) vkDestroyImageView(s_dev, c->view, NULL);
+    if (c->dep_view) vkDestroyImageView(s_dev, c->dep_view, NULL);
+    if (c->dst_color) vkDestroyImage(s_dev, c->dst_color, NULL);
+    if (c->dst_depth) vkDestroyImage(s_dev, c->dst_depth, NULL);
+    if (c->img) vkDestroyImage(s_dev, c->img, NULL);
+    if (c->dep_img) vkDestroyImage(s_dev, c->dep_img, NULL);
+    if (c->dst_color_mem) vkFreeMemory(s_dev, c->dst_color_mem, NULL);
+    if (c->dst_depth_mem) vkFreeMemory(s_dev, c->dst_depth_mem, NULL);
+    if (c->mem) vkFreeMemory(s_dev, c->mem, NULL);
+    if (c->dep_mem) vkFreeMemory(s_dev, c->dep_mem, NULL);
+    memset(c, 0, sizeof(*c)); /* also VK_IMAGE_LAYOUT_UNDEFINED */
 }
 
 static int ui_target_ensure(uint32_t w, uint32_t h) {
-    if (s_ui_fb && s_ui_w == w && s_ui_h == h) return 1;
+    if (s_ui->fb && s_ui->w == w && s_ui->h == h) return 1;
     vkDeviceWaitIdle(s_dev);
-    ui_target_destroy();
+    ui_composite_destroy(s_ui);
     if (!make_image(
             w, h, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            &s_ui_img, &s_ui_mem)) {
-        ui_target_destroy();
+            &s_ui->img, &s_ui->mem)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
-    if (!make_view(s_ui_img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui_view)) {
-        ui_target_destroy();
+    if (!make_view(s_ui->img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui->view)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
     if (!make_image(
             w, h, VK_FORMAT_D16_UNORM,
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            &s_ui_dep_img, &s_ui_dep_mem)) {
-        ui_target_destroy();
+            &s_ui->dep_img, &s_ui->dep_mem)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
-    if (!make_view(s_ui_dep_img, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, &s_ui_dep_view)) {
-        ui_target_destroy();
+    if (!make_view(s_ui->dep_img, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, &s_ui->dep_view)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
     if (!make_image(
             w, h, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-            &s_ui_dst_color, &s_ui_dst_color_mem)) {
-        ui_target_destroy();
+            &s_ui->dst_color, &s_ui->dst_color_mem)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
-    if (!make_view(s_ui_dst_color, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui_dst_color_view)) {
-        ui_target_destroy();
+    if (!make_view(s_ui->dst_color, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui->dst_color_view)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
     if (!make_image(
             w, h, VK_FORMAT_D16_UNORM,
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-            &s_ui_dst_depth, &s_ui_dst_depth_mem)) {
-        ui_target_destroy();
+            &s_ui->dst_depth, &s_ui->dst_depth_mem)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
-    if (!make_view(s_ui_dst_depth, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, &s_ui_dst_depth_view)) {
-        ui_target_destroy();
+    if (!make_view(s_ui->dst_depth, VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, &s_ui->dst_depth_view)) {
+        ui_composite_destroy(s_ui);
         return 0;
     }
     {
-        VkImageView views[2] = { s_ui_view, s_ui_dep_view };
+        VkImageView views[2] = { s_ui->view, s_ui->dep_view };
         VkFramebufferCreateInfo fci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
         fci.renderPass = s_rp;
         fci.attachmentCount = 2;
@@ -912,25 +925,25 @@ static int ui_target_ensure(uint32_t w, uint32_t h) {
         fci.width = w;
         fci.height = h;
         fci.layers = 1;
-        if (vkCreateFramebuffer(s_dev, &fci, NULL, &s_ui_fb) != VK_SUCCESS) {
-            ui_target_destroy();
+        if (vkCreateFramebuffer(s_dev, &fci, NULL, &s_ui->fb) != VK_SUCCESS) {
+            ui_composite_destroy(s_ui);
             return 0;
         }
     }
-    s_ui_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_ui_dep_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_ui_dst_color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    s_ui_dst_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!cmd_begin()) { ui_target_destroy(); return 0; }
-    to_layout(s_cmd, s_ui_dst_color, VK_IMAGE_ASPECT_COLOR_BIT,
-              &s_ui_dst_color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    to_layout(s_cmd, s_ui_dst_depth, VK_IMAGE_ASPECT_DEPTH_BIT,
-              &s_ui_dst_depth_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (!cmd_submit_wait()) { ui_target_destroy(); return 0; }
-    s_ui_dst_set = make_destination_descriptor_for(s_ui_dst_color_view, s_ui_dst_depth_view);
-    if (!s_ui_dst_set) { ui_target_destroy(); return 0; }
-    s_ui_w = w;
-    s_ui_h = h;
+    s_ui->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    s_ui->dep_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    s_ui->dst_color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    s_ui->dst_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!cmd_begin()) { ui_composite_destroy(s_ui); return 0; }
+    to_layout(s_cmd, s_ui->dst_color, VK_IMAGE_ASPECT_COLOR_BIT,
+              &s_ui->dst_color_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(s_cmd, s_ui->dst_depth, VK_IMAGE_ASPECT_DEPTH_BIT,
+              &s_ui->dst_depth_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!cmd_submit_wait()) { ui_composite_destroy(s_ui); return 0; }
+    s_ui->dst_set = make_destination_descriptor_for(s_ui->dst_color_view, s_ui->dst_depth_view);
+    if (!s_ui->dst_set) { ui_composite_destroy(s_ui); return 0; }
+    s_ui->w = w;
+    s_ui->h = h;
     return 1;
 }
 
@@ -955,51 +968,56 @@ static void ui_composite_extent(float target_ar, uint32_t *out_w, uint32_t *out_
 
 static int submit_pending(void);
 
+/* Record the next draws into the composite of s_cur. A new one starts as a copy of its 3D. */
 static int enter_ui_pass(uint32_t comp_w, uint32_t comp_h) {
     if (!s_cur) return 0;
-    if (s_ui_pass_recording && s_ui_w == comp_w && s_ui_h == comp_h &&
-        s_ui_owner == s_cur && s_cur->ui_composited) {
+    if (s_ui_pass_recording && s_cur->ui == s_ui && s_ui->w == comp_w && s_ui->h == comp_h)
         return 1;
-    }
-    if (s_ui_pass_recording && s_ui_owner && s_ui_owner != s_cur) {
-        ui_invalidate_target(s_ui_owner);
-    }
     if (s_nbatch && !submit_pending()) return 0;
+    s_ui_pass_recording = 0;
+    s_ui = &s_ui_composites[(s_cur->fba & 0x001fffffu) != 0u];
     if (!ui_target_ensure(comp_w, comp_h)) return 0;
-    if (!(s_ui_owner == s_cur && s_cur->ui_composited)) {
-        if (s_ui_owner && s_ui_owner != s_cur)
-            ui_invalidate_target(s_ui_owner);
+    if (s_cur->ui != s_ui) {
+        ui_composite_release(s_ui->owner);
+        ui_composite_release(s_cur);
         if (!cmd_begin()) return 0;
         to_layout(s_cmd, s_cur->img, VK_IMAGE_ASPECT_COLOR_BIT, &s_cur->layout,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        to_layout(s_cmd, s_ui_img, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui_layout,
+        to_layout(s_cmd, s_ui->img, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui->layout,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        {
-            VkImageBlit blt = {0};
-            blt.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            blt.srcSubresource.layerCount = 1;
-            blt.srcOffsets[1].x = (int32_t)(DRAW_W * s_render_scale);
-            blt.srcOffsets[1].y = (int32_t)(FB_H * s_render_scale);
-            blt.srcOffsets[1].z = 1;
-            blt.dstSubresource = blt.srcSubresource;
-            blt.dstOffsets[1].x = (int32_t)comp_w;
-            blt.dstOffsets[1].y = (int32_t)comp_h;
-            blt.dstOffsets[1].z = 1;
-            vkCmdBlitImage(s_cmd, s_cur->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           s_ui_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &blt, VK_FILTER_LINEAR);
-        }
-        to_layout(s_cmd, s_ui_dep_img, VK_IMAGE_ASPECT_DEPTH_BIT, &s_ui_dep_layout,
+        VkImageBlit blt = {0};
+        blt.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blt.srcSubresource.layerCount = 1;
+        blt.srcOffsets[1].x = (int32_t)(DRAW_W * s_render_scale);
+        blt.srcOffsets[1].y = (int32_t)(FB_H * s_render_scale);
+        blt.srcOffsets[1].z = 1;
+        blt.dstSubresource = blt.srcSubresource;
+        blt.dstOffsets[1].x = (int32_t)comp_w;
+        blt.dstOffsets[1].y = (int32_t)comp_h;
+        blt.dstOffsets[1].z = 1;
+        vkCmdBlitImage(s_cmd, s_cur->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       s_ui->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &blt, VK_FILTER_LINEAR);
+        to_layout(s_cmd, s_ui->dep_img, VK_IMAGE_ASPECT_DEPTH_BIT, &s_ui->dep_layout,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        {
-            VkClearDepthStencilValue dv = { 1.0f, 0u };
+        if (s_ui_depth_blit) {
+            to_layout(s_cmd, s_cur->dep->img, VK_IMAGE_ASPECT_DEPTH_BIT, &s_cur->dep->layout,
+                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            blt.srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            blt.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            vkCmdBlitImage(s_cmd, s_cur->dep->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           s_ui->dep_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &blt, VK_FILTER_NEAREST);
+        } else {
+            VkClearDepthStencilValue dv = { 0.0f, 0u }; /* far: the GE's depth grows nearer */
             VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
             vkCmdClearDepthStencilImage(
-                s_cmd, s_ui_dep_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rng);
+                s_cmd, s_ui->dep_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rng);
         }
         if (!cmd_submit_wait()) return 0;
-        s_cur->ui_composited = 1;
-        s_ui_owner = s_cur;
+        s_cur->ui = s_ui;
+        s_cur->ui_shown = 0;
+        s_ui->owner = s_cur;
         if (++s_present_gen == 0) ++s_present_gen;
         s_cur->ui_present_gen = s_present_gen;
         sr_ui_layout_note_split_frame(comp_w, comp_h);
@@ -1014,6 +1032,40 @@ static void leave_ui_pass(void) {
     s_ui_pass_recording = 0;
     s_ui_filter_override = SR_UI_FILTER_DEFAULT;
     s_ui_force_linear = -1;
+}
+
+static int begin_target(void);
+
+/* Choose where a draw that is not UI goes. The game draws some 3D after its 2D (the compass, a
+ * card's model): that must cover the UI, so it follows the UI into the composite, stretched as the
+ * 3D below it. Once the composite was shown, a draw like this starts the next frame instead. */
+static int route_world_draw(void) {
+    int composited = 0;
+    for (int i = 0; i < UI_COMPOSITES; i++) composited |= s_ui_composites[i].owner != NULL;
+    if (!composited) {
+        leave_ui_pass();
+        return 1;
+    }
+    if (!begin_target()) {
+        s_error = 1;
+        return 0;
+    }
+    if (!s_cur->ui || s_cur->ui_shown) {
+        leave_ui_pass();
+        ui_composite_release(s_cur);
+        return 1;
+    }
+    if (!enter_ui_pass(s_cur->ui->w, s_cur->ui->h)) {
+        s_error = 1;
+        return 0;
+    }
+    memset(&s_ui_cur_tx, 0, sizeof(s_ui_cur_tx));
+    s_ui_cur_tx.scale_x = (float)s_ui->w / (float)DRAW_W;
+    s_ui_cur_tx.scale_y = (float)s_ui->h / (float)FB_H;
+    s_ui_cur_layer = SR_UI_LAYER_WORLD_OVERLAY;
+    s_ui_filter_override = SR_UI_FILTER_DEFAULT;
+    s_ui_force_linear = -1;
+    return 1;
 }
 
 static int ui_should_route_current_draw(int persp, SrUiTransform *out_tx, uint32_t *out_w, uint32_t *out_h) {
@@ -1033,7 +1085,6 @@ static int ui_should_route_current_draw(int persp, SrUiTransform *out_tx, uint32
     ui_composite_extent(target_ar, &comp_w, &comp_h);
     sr_ui_layout_compute_transform(cls, comp_w, comp_h, ui_scale, ui_scale_mode, out_tx);
     s_ui_cur_tx = *out_tx;
-    s_ui_cur_rule_index = cls->rule_index;
     s_ui_cur_layer = cls->layer;
     s_ui_filter_override = out_tx->filter_mode;
     s_ui_force_linear = (out_tx->filter_mode == SR_UI_FILTER_INTEGER)
@@ -1067,13 +1118,13 @@ static void target_changed(Target *t) {
 }
 
 static void render_pass_begin(Target *t) {
-    uint32_t width = s_ui_pass_recording ? s_ui_w : render_width();
-    uint32_t height = s_ui_pass_recording ? s_ui_h : render_height();
-    VkImage color_img = s_ui_pass_recording ? s_ui_img : t->img;
-    VkImageLayout *color_layout = s_ui_pass_recording ? &s_ui_layout : &t->layout;
-    VkImage depth_img = s_ui_pass_recording ? s_ui_dep_img : t->dep->img;
-    VkImageLayout *depth_layout = s_ui_pass_recording ? &s_ui_dep_layout : &t->dep->layout;
-    VkFramebuffer fb = s_ui_pass_recording ? s_ui_fb : t->fb;
+    uint32_t width = s_ui_pass_recording ? s_ui->w : render_width();
+    uint32_t height = s_ui_pass_recording ? s_ui->h : render_height();
+    VkImage color_img = s_ui_pass_recording ? s_ui->img : t->img;
+    VkImageLayout *color_layout = s_ui_pass_recording ? &s_ui->layout : &t->layout;
+    VkImage depth_img = s_ui_pass_recording ? s_ui->dep_img : t->dep->img;
+    VkImageLayout *depth_layout = s_ui_pass_recording ? &s_ui->dep_layout : &t->dep->layout;
+    VkFramebuffer fb = s_ui_pass_recording ? s_ui->fb : t->fb;
     to_layout(s_cmd, color_img, VK_IMAGE_ASPECT_COLOR_BIT, color_layout,
               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     to_layout(s_cmd, depth_img, VK_IMAGE_ASPECT_DEPTH_BIT, depth_layout,
@@ -1083,28 +1134,36 @@ static void render_pass_begin(Target *t) {
     rbi.renderArea.extent.width = width;
     rbi.renderArea.extent.height = height;
     vkCmdBeginRenderPass(s_cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-    VkViewport vp = { 0, 0, (float)width, (float)height, 0.0f, 1.0f };
+}
+
+/* The vertex shaders map FB_W guest pixels to the viewport. UI vertices are put in the composite's
+ * own pixels (put_vert_ui); other draws in it keep guest pixels, of which it shows DRAW_W. */
+static void set_viewport(int over_ui) {
+    float width = (float)(s_ui_pass_recording ? s_ui->w : render_width());
+    float height = (float)(s_ui_pass_recording ? s_ui->h : render_height());
+    if (over_ui) width *= (float)FB_W / (float)DRAW_W;
+    VkViewport vp = { 0, 0, width, height, 0.0f, 1.0f };
     vkCmdSetViewport(s_cmd, 0, 1, &vp);
 }
 
 static void render_pass_end(Target *t) {
     vkCmdEndRenderPass(s_cmd);
     if (s_ui_pass_recording)
-        s_ui_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        s_ui->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     else
         t->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 }
 
 static void snapshot_destination(Target *t) {
     VkImageCopy copy = {0};
-    VkImage src_c = s_ui_pass_recording ? s_ui_img : t->img;
-    VkImageLayout *src_cl = s_ui_pass_recording ? &s_ui_layout : &t->layout;
-    VkImage src_d = s_ui_pass_recording ? s_ui_dep_img : t->dep->img;
-    VkImageLayout *src_dl = s_ui_pass_recording ? &s_ui_dep_layout : &t->dep->layout;
-    VkImage dst_c = s_ui_pass_recording ? s_ui_dst_color : s_dst_color;
-    VkImageLayout *dst_cl = s_ui_pass_recording ? &s_ui_dst_color_layout : &s_dst_color_layout;
-    VkImage dst_d = s_ui_pass_recording ? s_ui_dst_depth : s_dst_depth;
-    VkImageLayout *dst_dl = s_ui_pass_recording ? &s_ui_dst_depth_layout : &s_dst_depth_layout;
+    VkImage src_c = s_ui_pass_recording ? s_ui->img : t->img;
+    VkImageLayout *src_cl = s_ui_pass_recording ? &s_ui->layout : &t->layout;
+    VkImage src_d = s_ui_pass_recording ? s_ui->dep_img : t->dep->img;
+    VkImageLayout *src_dl = s_ui_pass_recording ? &s_ui->dep_layout : &t->dep->layout;
+    VkImage dst_c = s_ui_pass_recording ? s_ui->dst_color : s_dst_color;
+    VkImageLayout *dst_cl = s_ui_pass_recording ? &s_ui->dst_color_layout : &s_dst_color_layout;
+    VkImage dst_d = s_ui_pass_recording ? s_ui->dst_depth : s_dst_depth;
+    VkImageLayout *dst_dl = s_ui_pass_recording ? &s_ui->dst_depth_layout : &s_dst_depth_layout;
     to_layout(s_cmd, src_c, VK_IMAGE_ASPECT_COLOR_BIT, src_cl,
               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     to_layout(s_cmd, src_d, VK_IMAGE_ASPECT_DEPTH_BIT, src_dl,
@@ -1116,8 +1175,8 @@ static void snapshot_destination(Target *t) {
     copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     copy.srcSubresource.layerCount = 1;
     copy.dstSubresource = copy.srcSubresource;
-    copy.extent.width = s_ui_pass_recording ? s_ui_w : render_width();
-    copy.extent.height = s_ui_pass_recording ? s_ui_h : render_height();
+    copy.extent.width = s_ui_pass_recording ? s_ui->w : render_width();
+    copy.extent.height = s_ui_pass_recording ? s_ui->h : render_height();
     copy.extent.depth = 1;
     vkCmdCopyImage(
         s_cmd, src_c, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1450,7 +1509,7 @@ static int submit_pending_impl(void) {
     dispatch_tnl_preprocess();
 
     VkDeviceSize zero = 0;
-    VkDescriptorSet dst_set = s_ui_pass_recording ? s_ui_dst_set : s_dst_set;
+    VkDescriptorSet dst_set = s_ui_pass_recording ? s_ui->dst_set : s_dst_set;
     vkCmdBindDescriptorSets(
         s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_playout,
         1, 1, &dst_set, 0, NULL);
@@ -1460,6 +1519,7 @@ static int submit_pending_impl(void) {
 
     VkPipeline cur = VK_NULL_HANDLE;
     int bound_tnl = -1;
+    int viewport = -1;
     GeVkFeedbackRegion feedback = {0};
     GeVkRegion whole = {0, 0, (int32_t)render_width(), (int32_t)texture_height()};
     for (uint32_t i = 0; i < s_nbatch; i++) {
@@ -1492,6 +1552,11 @@ static int submit_pending_impl(void) {
         if (!pass_open) {
             render_pass_begin(t);
             pass_open = 1;
+            viewport = -1;
+        }
+        if (viewport != b->over_ui) {
+            viewport = b->over_ui;
+            set_viewport(viewport);
         }
         VkPipeline p = pipe_get(&b->key);
         if (!p) {
@@ -1632,7 +1697,8 @@ static int target_readback(Target *t) {
     if (!t->gpu_valid) return 1;
     if (t == s_cur && s_nbatch && !submit_pending()) return 0;
     if (t->clean_gen == t->render_gen) return 1;   /* VRAM already current */
-    if (t->ui_composited && s_ui_owner == t && s_ui_img != VK_NULL_HANDLE) {
+    if (t->ui) {
+        UiComposite *c = t->ui;
         if (!s_ui_rb_img) {
             if (!make_image(
                     DRAW_W, FB_H, VK_FORMAT_R8G8B8A8_UNORM,
@@ -1643,7 +1709,7 @@ static int target_readback(Target *t) {
             s_ui_rb_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         }
         if (!cmd_begin()) return 0;
-        to_layout(s_cmd, s_ui_img, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui_layout,
+        to_layout(s_cmd, c->img, VK_IMAGE_ASPECT_COLOR_BIT, &c->layout,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         to_layout(s_cmd, s_ui_rb_img, VK_IMAGE_ASPECT_COLOR_BIT, &s_ui_rb_layout,
                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1651,14 +1717,14 @@ static int target_readback(Target *t) {
             VkImageBlit blt = {0};
             blt.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             blt.srcSubresource.layerCount = 1;
-            blt.srcOffsets[1].x = (int32_t)s_ui_w;
-            blt.srcOffsets[1].y = (int32_t)s_ui_h;
+            blt.srcOffsets[1].x = (int32_t)c->w;
+            blt.srcOffsets[1].y = (int32_t)c->h;
             blt.srcOffsets[1].z = 1;
             blt.dstSubresource = blt.srcSubresource;
             blt.dstOffsets[1].x = DRAW_W;
             blt.dstOffsets[1].y = FB_H;
             blt.dstOffsets[1].z = 1;
-            vkCmdBlitImage(s_cmd, s_ui_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            vkCmdBlitImage(s_cmd, c->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            s_ui_rb_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &blt, VK_FILTER_LINEAR);
         }
@@ -1886,7 +1952,7 @@ static int target_upload(Target *t) {
     if (sync_end >= sync_start)
         s_framebuffer_upload_sync_ticks += sync_end - sync_start;
     t->gpu_valid = 1;
-    ui_invalidate_target(t);
+    ui_composite_release(t);
     target_changed(t);
     t->clean_gen = t->render_gen;          /* VRAM is the source: in sync by definition */
     s_cnt_upload++;
@@ -1895,7 +1961,7 @@ static int target_upload(Target *t) {
 
 static void target_destroy(Target *t) {
     if (!t->used) return;
-    ui_invalidate_target(t);
+    ui_composite_release(t);
     if (t->fb) vkDestroyFramebuffer(s_dev, t->fb, NULL);
     if (t->set_n) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &t->set_n);
     if (t->set_l) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &t->set_l);
@@ -3021,8 +3087,8 @@ static void put_vert(float x, float y, float z, float rw, float u, float v, floa
 static void put_vert_ui(float ux, float uy, float z, float rw, float u, float v, float fog,
                         int r, int g, int b, int a) {
     GpuVert *o = &s_vmap[s_nverts++];
-    o->x = (ux / (float)s_ui_w) * 512.0f;
-    o->y = (uy / (float)s_ui_h) * 272.0f;
+    o->x = (ux / (float)s_ui->w) * 512.0f;
+    o->y = (uy / (float)s_ui->h) * 272.0f;
     o->z = z; o->rw = rw;
     o->u = u; o->v = v; o->fog = fog;
     uint32_t cr = (uint32_t)(r < 0 ? 0 : r > 255 ? 255 : r);
@@ -3068,8 +3134,9 @@ static int build_state(int persp, int sprite, Batch *b) {
     int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;
     if (sx1 > sx2 || sy1 > sy2) { b->sw = 0; return 1; }
     if (s_ui_pass_recording) {
+        b->over_ui = s_ui_cur_layer == SR_UI_LAYER_WORLD_OVERLAY;
         sr_ui_layout_map_scissor(
-            &s_ui_cur_tx, sx1, sy1, sx2, sy2, s_ui_w, s_ui_h,
+            &s_ui_cur_tx, sx1, sy1, sx2, sy2, s_ui->w, s_ui->h,
             &b->sx, &b->sy, &b->sw, &b->sh);
         if (b->sw <= 0 || b->sh <= 0) { b->sw = 0; return 1; }
     } else {
@@ -3262,7 +3329,8 @@ typedef struct {
     int persp, sprite;
     uint32_t flushgen;
     uint32_t texrep_reach_gen; /* texture keys change when a sampled reach grows */
-    int ui_pass, ui_rule_index, ui_layer, ui_filter;
+    int ui_pass, ui_layer, ui_filter;
+    SrUiTransform ui_tx; /* the scissor follows it */
 } StateSnap;
 static StateSnap s_snapst;
 static Batch     s_tmpl;
@@ -3304,7 +3372,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->flushgen = s_flushgen;
     o->texrep_reach_gen = g_sr_texrep_active ? sr_texrep_reach_generation() : 0u;
     o->ui_pass = s_ui_pass_recording;
-    o->ui_rule_index = s_ui_pass_recording ? s_ui_cur_rule_index : -1;
+    if (s_ui_pass_recording) o->ui_tx = s_ui_cur_tx;
     o->ui_layer = s_ui_pass_recording ? s_ui_cur_layer : 0;
     o->ui_filter = s_ui_pass_recording ? s_ui_filter_override : 0;
 }
@@ -3340,7 +3408,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
         Batch *last = &s_batch[s_nbatch - 1];
         if (last->first + last->count == first &&
             (!(b->key.manual || b->feedback) || last->draw_serial == b->draw_serial) &&
-            last->feedback == b->feedback &&
+            last->feedback == b->feedback && last->over_ui == b->over_ui &&
             !memcmp(&last->key, &b->key, sizeof(b->key)) &&
             last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
             !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
@@ -3370,7 +3438,6 @@ static int hook_transform_draw(const GeTnlDraw *draw) {
         enabled =
             value && value[0] && strcmp(value, "0") != 0 ? 1 : 0;
     }
-    leave_ui_pass();
     int points = draw && draw->primitive == GE_TNL_POINTS;
     int sprites = draw && draw->primitive == GE_TNL_SPRITES;
     int triangles = draw &&
@@ -3443,6 +3510,7 @@ static int hook_transform_draw(const GeTnlDraw *draw) {
         return 0;
     }
 
+    if (!route_world_draw()) return 1;
     Batch batch;
     if (!state_get(1, points || sprites, &batch)) return 1;
     if (batch.sw <= 0) return 1;
@@ -3450,7 +3518,7 @@ static int hook_transform_draw(const GeTnlDraw *draw) {
         s_error = 1;
         return 1;
     }
-    ui_invalidate_target(s_cur);
+    if (!s_ui_pass_recording) ui_composite_release(s_cur);
     uint32_t state_index = s_tnl_nstates;
     ge_tnl_gpu_state_build(
         draw->state, &s_tnl_smap[s_tnl_nstates++]);
@@ -3568,7 +3636,7 @@ static int hook_through_sprite_compact(
         s_error = 1;
         return 1;
     }
-    ui_invalidate_target(s_cur);
+    if (!s_ui_pass_recording) ui_composite_release(s_cur);
     if (s_tnl_nverts & 1u) {
         memset(
             &s_tnl_vmap[s_tnl_nverts++], 0,
@@ -3615,8 +3683,8 @@ static int hook_tri_impl(
             s_error = 1;
             return 1;
         }
-    } else {
-        leave_ui_pass();
+    } else if (!route_world_draw()) {
+        return 1;
     }
     if (!ensure_room(3)) return 1;
     static int nocull = -1;
@@ -3625,7 +3693,7 @@ static int hook_tri_impl(
     if (!state_get(persp, 0, &b)) return 1;
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     if (!begin_target()) { s_error = 1; return 1; }
-    if (!routed_ui) ui_invalidate_target(s_cur);
+    if (!s_ui_pass_recording) ui_composite_release(s_cur);
     uint32_t first = s_nverts;
     /* flat shading: provoking vertex is the LAST one on the PSP; clear triangles always
      * use C's color (raster_tri clear branch) */
@@ -3662,7 +3730,7 @@ static int hook_sprite_impl(
             return 1;
         }
     } else {
-        leave_ui_pass();
+        if (!route_world_draw()) return 1;
         if (!persp && hook_through_sprite_compact(p0, p1))
             return 1;
     }
@@ -3670,7 +3738,7 @@ static int hook_sprite_impl(
     Batch b;
     if (!state_get(persp, 1, &b)) return 1;
     if (!begin_target()) { s_error = 1; return 1; }
-    if (!routed_ui) ui_invalidate_target(s_cur);
+    if (!s_ui_pass_recording) ui_composite_release(s_cur);
 
     float xa = floorf(fminf(p0->x, p1->x)), xb = floorf(fmaxf(p0->x, p1->x));
     float ya = floorf(fminf(p0->y, p1->y)), yb = floorf(fmaxf(p0->y, p1->y));
@@ -3734,14 +3802,14 @@ static int hook_line_impl(
             s_error = 1;
             return 1;
         }
-    } else {
-        leave_ui_pass();
+    } else if (!route_world_draw()) {
+        return 1;
     }
     if (!ensure_room(6)) return 1;
     Batch b;
     if (!state_get(persp, 1, &b)) return 1;
     if (!begin_target()) { s_error = 1; return 1; }
-    if (!routed_ui) ui_invalidate_target(s_cur);
+    if (!s_ui_pass_recording) ui_composite_release(s_cur);
 
     float ax_in = A->x, ay_in = A->y, bx_in = B->x, by_in = B->y;
     if (routed_ui) {
@@ -3791,14 +3859,14 @@ static int hook_point_impl(const GeVtx *A, int persp) {
             s_error = 1;
             return 1;
         }
-    } else {
-        leave_ui_pass();
+    } else if (!route_world_draw()) {
+        return 1;
     }
     if (!ensure_room(6)) return 1;
     Batch b;
     if (!state_get(persp, 1, &b)) return 1;
     if (!begin_target()) { s_error = 1; return 1; }
-    if (!routed_ui) ui_invalidate_target(s_cur);
+    if (!s_ui_pass_recording) ui_composite_release(s_cur);
     uint32_t first = s_nverts;
     if (routed_ui) {
         float x0, y0, x1, y1;
@@ -3877,7 +3945,7 @@ static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
         if (a0 < t->fba + flen && t->fba < a0 + bytes) {
             if (t == s_cur && s_nbatch && !submit_pending()) return;
             t->gpu_valid = 0;             /* next use re-seeds from guest VRAM */
-            ui_invalidate_target(t);
+            ui_composite_release(t);
             s_cnt_dirty++;
         }
     }
@@ -4062,13 +4130,15 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     int transitioned;
     uint64_t present_start = stage_counter();
     int result;
-    if (t->ui_composited && s_ui_owner == t && s_ui_img != VK_NULL_HANDLE) {
+    if (t->ui) {
+        UiComposite *c = t->ui;
+        t->ui_shown = 1;
         result = sdl3vk_present_image(
-            (void *)s_ui_img,
-            s_ui_w,
-            s_ui_h,
-            t->ui_present_gen, (uint32_t)s_ui_layout, &transitioned);
-        if (transitioned) s_ui_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            (void *)c->img,
+            c->w,
+            c->h,
+            t->ui_present_gen, (uint32_t)c->layout, &transitioned);
+        if (transitioned) c->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     } else {
         result = sdl3vk_present_image(
             (void *)t->img,
@@ -4316,6 +4386,7 @@ static int gegpu_init(void) {
         VkQueueFamilyProperties queue_properties[16];
         uint32_t queue_property_count = 16;
         vkGetPhysicalDeviceProperties(s_pdev, &properties);
+        s_ui_depth_blit = depth_blit_supported();
         s_max_image_dim = properties.limits.maxImageDimension2D ? properties.limits.maxImageDimension2D : 4096u;
         vkGetPhysicalDeviceQueueFamilyProperties(
             s_pdev, &queue_property_count, queue_properties);
@@ -5109,7 +5180,7 @@ static void gegpu_shutdown(void) {
             s_dev, s_tex_decode_layout, NULL);
     if (s_dpool_tex)
         vkDestroyDescriptorPool(s_dev, s_dpool_tex, NULL);
-    ui_target_destroy();
+    for (int i = 0; i < UI_COMPOSITES; i++) ui_composite_destroy(&s_ui_composites[i]);
     if (s_ui_rb_img) { vkDestroyImage(s_dev, s_ui_rb_img, NULL); s_ui_rb_img = VK_NULL_HANDLE; }
     if (s_ui_rb_mem) { vkFreeMemory(s_dev, s_ui_rb_mem, NULL); s_ui_rb_mem = VK_NULL_HANDLE; }
     s_ui_rb_layout = VK_IMAGE_LAYOUT_UNDEFINED;

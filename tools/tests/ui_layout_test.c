@@ -73,6 +73,10 @@ static void test_parse_and_errors(void) {
         "[[region]]\nid = \"a\"\nscreen_id = \"*\"\nrect = [0, 0, 500, 272]\n";
     check_true("reject oob rect", !sr_ui_layout_load_config_text(bad_oob, err, sizeof(err)));
 
+    const char *bad_widget =
+        "[[region]]\nid = \"a\"\nscreen_id = \"*\"\nwidget = \"\"\n";
+    check_true("reject empty widget", !sr_ui_layout_load_config_text(bad_widget, err, sizeof(err)));
+
     const char *missing_id =
         "[[region]]\nscreen_id = \"*\"\nanchor = \"CM\"\n";
     check_true("reject missing id", !sr_ui_layout_load_config_text(missing_id, err, sizeof(err)));
@@ -125,25 +129,25 @@ static void test_classify_rules(void) {
 
     /* Fullscreen match */
     check_true("classify fullscreen",
-               sr_ui_layout_classify("title", 0x089b7f80u, "", 0, 6, 0,
+               sr_ui_layout_classify("title", 0x089b7f80u, NULL, "", 0, 6, 0,
                                      0.0f, 0.0f, 480.0f, 272.0f, &cls));
     check_true("fullscreen id", strcmp(cls.id, "fx_full") == 0);
     check_true("fullscreen layer", cls.layer == SR_UI_LAYER_FULLSCREEN_FX);
 
     /* Exact stage + tex_key + list_addr + width */
     check_true("classify world marker",
-               sr_ui_layout_classify("st00", 0x089b7f80u, "deadbeef_0000_t8_16x16", 1, 6, 5,
+               sr_ui_layout_classify("st00", 0x089b7f80u, NULL, "deadbeef_0000_t8_16x16", 1, 6, 5,
                                      200.0f, 100.0f, 224.0f, 124.0f, &cls));
     check_true("world marker layer", cls.layer == SR_UI_LAYER_WORLD_OVERLAY);
 
     /* Gameplay wildcard matches st01, not title */
     check_true("gameplay matches st01",
-               sr_ui_layout_classify("st01", 0x089b7f80u, "", 1, 6, 5,
+               sr_ui_layout_classify("st01", 0x089b7f80u, NULL, "", 1, 6, 5,
                                      100.0f, 220.0f, 160.0f, 260.0f, &cls));
     check_true("hand anchor CB", cls.anchor == SR_UI_ANCHOR_CB);
 
     check_true("title misses gameplay rule",
-               !sr_ui_layout_classify("title", 0x089b7f80u, "", 1, 6, 5,
+               !sr_ui_layout_classify("title", 0x089b7f80u, NULL, "", 1, 6, 5,
                                       100.0f, 220.0f, 160.0f, 260.0f, &cls));
     check_true("unclassified fallback",
                !cls.classified && cls.layer == SR_UI_LAYER_UNCLASSIFIED &&
@@ -251,13 +255,15 @@ static void test_split_gating_and_telemetry(void) {
     check_true("split on with integer",
                sr_ui_layout_split_active(0, 1.0f, SR_GRAPHICS_UI_SCALE_INTEGER));
 
-    sr_ui_layout_classify("st00", 0x089b7f80u, "", 1, 6, 5, 10.0f, 10.0f, 50.0f, 30.0f, &cls);
+    sr_ui_layout_classify("st00", 0x089b7f80u, NULL, "", 1, 6, 5, 10.0f, 10.0f, 50.0f, 30.0f, &cls);
     sr_ui_layout_record_draw(&cls, 0x089b7f80u, "", 1, 6, 5, 10.0f, 10.0f, 50.0f, 30.0f, 1);
     sr_ui_layout_note_split_frame(1260u, 544u);
+    sr_ui_layout_note_split_lost();
     sr_ui_layout_get_stats(&st);
     check_true("telemetry total==1", st.total_through_draws == 1u);
     check_true("telemetry ui_pass==1", st.ui_pass_draws == 1u);
     check_true("telemetry split_frames==1", st.split_frames == 1u);
+    check_true("telemetry split_lost==1", st.split_lost == 1u);
     check_true("telemetry output extent", st.output_w == 1260u && st.output_h == 544u);
 
     sr_ui_layout_set_stage("st01");
@@ -276,32 +282,24 @@ static void test_split_gating_and_telemetry(void) {
 static void test_builtin_defaults(void) {
     SrUiClassification cls;
     sr_ui_layout_reset_for_test();
-    check_true("builtin defaults loaded", sr_ui_layout_rule_count() == 17u);
+    check_true("builtin defaults loaded", sr_ui_layout_rule_count() == 37u);
 
     check_true("init help bar classified",
-               sr_ui_layout_classify("init", 0x089b7f80u,
+               sr_ui_layout_classify("init", 0x089b7f80u, NULL,
                                      "01011b3564bf5756_d7a21812251e9665_t4_512x64",
                                      1, 5, 4, 155.0f, 231.0f, 368.0f, 272.0f, &cls) &&
                strcmp(cls.id, "init_help_bar") == 0 &&
                cls.anchor == SR_UI_ANCHOR_CB);
 
     check_true("st00 banner classified",
-               sr_ui_layout_classify("st00", 0x089b8000u,
+               sr_ui_layout_classify("st00", 0x089b8000u, NULL,
                                      "1ea1d569beea36b4_d97e338540fddc3a_t4_512x64",
                                      1, 5, 4, 68.0f, 104.0f, 412.0f, 151.0f, &cls) &&
                strcmp(cls.id, "st00_overlay_banner") == 0 &&
                cls.layer == SR_UI_LAYER_UI);
 
-    check_true("st00 world markers classified",
-               sr_ui_layout_classify("st00", 0x089b8000u,
-                                     "a3ce452afb585c1a_bbbebcc6a53f5ae5_t4_256x256",
-                                     1, 5, 4, 192.0f, 74.0f, 288.0f, 170.0f, &cls) &&
-               strcmp(cls.id, "st00_center_world_markers") == 0 &&
-               cls.layer == SR_UI_LAYER_WORLD_OVERLAY &&
-               cls.scale_mode == SR_UI_SCALE_WORLD_OVERLAY);
-
     check_true("st00 hud divider classified",
-               sr_ui_layout_classify("st00", 0x089b7f80u, "", 0, 6, 4,
+               sr_ui_layout_classify("st00", 0x089b7f80u, NULL, "", 0, 6, 4,
                                      2.0f, 186.0f, 478.0f, 188.0f, &cls) &&
                strcmp(cls.id, "st00_hud_divider") == 0 &&
                cls.layer == SR_UI_LAYER_UI);
@@ -311,12 +309,126 @@ static void test_builtin_defaults(void) {
                                               NULL, 0));
 }
 
+/* Classify a small draw emitted at address, as ge.c does. */
+static SrUiClassification classify_at(uint32_t address, float x0, float y0, float x1, float y1) {
+    SrUiClassification cls;
+    sr_ui_layout_classify(
+        "st01", 0u, sr_ui_widget_at(address, 0.5f * (x0 + x1), 0.5f * (y0 + y1)), "", 1, 6, 4,
+        x0, y0, x1, y1, &cls);
+    return cls;
+}
+
+static void test_widget_spans(void) {
+    const SrUiWidget panel = {"lay_unitinfo", 1, 120.0f, 80.0f};
+    const SrUiWidget hand = {"lay_card", 0, 0.0f, 0.0f};
+    const SrUiWidget text = {"node_7fff", 0, 0.0f, 0.0f};
+    const SrUiWidget popup = {"popup", 1, 300.0f, 150.0f};
+    const float box[4] = {280.0f, 120.0f, 319.0f, 140.0f};
+    const SrUiWidget *w;
+    sr_ui_layout_reset_for_test();
+    check_true("nothing tagged", sr_ui_widget_at(0x09889c00u, 0.0f, 0.0f) == NULL);
+
+    /* The list is written through its uncached mirror and read back through either. */
+    sr_ui_widget_begin(0x49889bf0u, 0x49889c00u, &panel);
+    sr_ui_widget_end(0x49889d00u);
+    sr_ui_widget_begin(0x49889bf0u, 0x49889d00u, &hand);
+    sr_ui_widget_end(0x49889e00u);
+    w = sr_ui_widget_at(0x09889cfcu, 0.0f, 0.0f);
+    check_true("last command of a widget", w && strcmp(w->name, "lay_unitinfo") == 0);
+    w = sr_ui_widget_at(0x49889d00u, 0.0f, 0.0f);
+    check_true("first command of the next", w && strcmp(w->name, "lay_card") == 0);
+    check_true("after the last widget", sr_ui_widget_at(0x09889e00u, 0.0f, 0.0f) == NULL);
+    w = sr_ui_widget_named("lay_unitinfo");
+    check_true("find by name", w && w->anchor_x == 120.0f);
+    check_true("unknown name", sr_ui_widget_named("lay_posture") == NULL);
+
+    /* The other buffer does not disturb this one; its restart drops the old tags. */
+    sr_ui_widget_begin(0x499c9bf0u, 0x499c9c00u, &hand);
+    sr_ui_widget_end(0x499c9d00u);
+    check_true("double buffering", sr_ui_widget_at(0x09889c00u, 0.0f, 0.0f) != NULL);
+    sr_ui_widget_begin(0x49889bf0u, 0x49889c80u, &hand);
+    sr_ui_widget_end(0x49889d00u);
+    check_true("restart drops old tags", sr_ui_widget_at(0x09889c00u, 0.0f, 0.0f) == NULL);
+    check_true("restart keeps the other list", sr_ui_widget_at(0x099c9c00u, 0.0f, 0.0f) != NULL);
+
+    /* One text node, partly on a world point. */
+    sr_ui_widget_begin(0x49889bf0u, 0x49889e00u, &text);
+    sr_ui_widget_part(box, &popup);
+    sr_ui_widget_end(0x49889f00u);
+    check_true("part of a widget",
+               strcmp(classify_at(0x09889e10u, 298.0f, 120.0f, 310.0f, 140.0f).widget.name,
+                      "popup") == 0);
+    check_true("rest of a widget",
+               strcmp(classify_at(0x09889e10u, 13.0f, 124.0f, 25.0f, 144.0f).id,
+                      "target_info") == 0);
+}
+
+static void test_widget_rules(void) {
+    SrUiWidget panel = {"lay_unitinfo", 1, 120.0f, 80.0f};
+    const SrUiWidget unknown = {"lay_unit", 0, 0.0f, 0.0f};
+    SrUiClassification cls;
+    SrUiTransform tx, right;
+    float x, y;
+    sr_widescreen_reset_for_test();
+    sr_ui_layout_reset_for_test();
+
+    /* 21:9 at 272 lines: the panel keeps its size and its distance from the unit. */
+    sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 130.0f, 90.0f, 160.0f, 100.0f, &cls);
+    check_true("panel rule", strcmp(cls.id, "panel_on_unit") == 0 && cls.layer == SR_UI_LAYER_UI);
+    sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &tx);
+    sr_ui_layout_map_point(&tx, 120.0f, 80.0f, &x, &y);
+    check_near("anchor follows the 3D frame", x, 160.0f, 1e-3f);
+    check_near("anchor height", y, 80.0f, 1e-3f);
+    sr_ui_layout_map_point(&tx, 150.0f, 100.0f, &x, &y);
+    check_near("offset keeps its size", x, 190.0f, 1e-3f);
+    sr_ui_layout_compute_transform(&cls, 1280u, 544u, 1.5f, 0, &tx);
+    sr_ui_layout_map_point(&tx, 120.0f, 80.0f, &x, &y);
+    check_near("anchor ignores the ui scale", x, 320.0f, 1e-3f);
+    sr_ui_layout_map_point(&tx, 150.0f, 80.0f, &x, &y);
+    check_near("offset takes the ui scale", x, 410.0f, 1e-3f);
+
+    /* Unit off screen: what the game kept on screen stays there. */
+    cls.widget.anchor_x = -200.0f;
+    sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &tx);
+    sr_ui_layout_map_point(&tx, 2.0f, 80.0f, &x, &y);
+    check_near("off-screen anchor is clamped", x, 2.0f, 1e-3f);
+
+    /* No anchor yet: centred, not at the corner. */
+    panel.has_anchor = 0;
+    sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 130.0f, 90.0f, 160.0f, 100.0f, &cls);
+    sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &tx);
+    check_near("no anchor", tx.offset_x, 80.0f, 1e-3f);
+
+    /* A widget moves in one piece, whatever rectangle its parts are in. */
+    snprintf(panel.name, sizeof(panel.name), "lay_sysmenu");
+    sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 0.0f, 61.0f, 150.0f, 77.0f, &cls);
+    sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &tx);
+    sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 145.0f, 115.0f, 294.0f, 131.0f, &cls);
+    sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &right);
+    check_true("submenu stays with its list", memcmp(&tx, &right, sizeof(tx)) == 0);
+
+    /* The compass cube is 3D: what is behind it does not take the ui scale. */
+    snprintf(panel.name, sizeof(panel.name), "compass_bg");
+    sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 60.0f, 226.0f, 107.0f, 266.0f, &cls);
+    sr_ui_layout_compute_transform(&cls, 1280u, 544u, 1.25f, SR_GRAPHICS_UI_SCALE_INTEGER, &tx);
+    check_true("compass background", tx.scale_x == 2.0f && tx.offset_x == 160.0f &&
+                                         tx.offset_y == 0.0f && !tx.snap_integer);
+
+    /* Whole names only, and untagged draws fall through to the rectangles. */
+    sr_ui_layout_classify("st01", 0u, &unknown, "", 1, 6, 4, 10.0f, 10.0f, 20.0f, 20.0f, &cls);
+    check_true("prefix of a name", strcmp(cls.id, "gameplay_top_left") == 0);
+    sr_ui_layout_classify("st01", 0u, NULL, "", 1, 6, 4, 10.0f, 10.0f, 20.0f, 20.0f, &cls);
+    check_true("untagged draw", strcmp(cls.id, "gameplay_top_left") == 0 && !cls.widget.name[0]);
+}
+
 int main(void) {
     test_parse_and_errors();
     test_classify_rules();
     test_anchors_and_transforms();
     test_split_gating_and_telemetry();
     test_builtin_defaults();
+    test_widget_spans();
+    test_widget_rules();
     if (failures) {
         fprintf(stderr, "ui_layout tests: %d failure(s)\n", failures);
         return 1;

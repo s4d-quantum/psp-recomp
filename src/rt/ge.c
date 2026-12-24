@@ -1935,6 +1935,26 @@ static size_t s_through_vertex_capacity;
 static Vtx *s_ui_sw_vertex_cache;
 static size_t s_ui_sw_vertex_capacity;
 
+/* SR_UI_DRAW_LOG=<file>: one line per classified through-mode draw, with the address of its
+ * PRIM command and vertices, to find the guest code that emitted it. */
+static void ui_draw_log(
+    const SrUiClassification *cls, const char *tex_key, uint32_t vertices,
+    float min_x, float min_y, float max_x, float max_y) {
+    static int state = -1;
+    static FILE *file;
+    if (state < 0) {
+        const char *path = getenv("SR_UI_DRAW_LOG");
+        file = path && path[0] ? fopen(path, "w") : NULL;
+        state = file != NULL;
+    }
+    if (!state) return;
+    fprintf(
+        file, "%u\t0x%08x\t0x%08x\t%s\t%s\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n",
+        sr_present_count(), ge_debug_context().draw_pc, vertices,
+        cls->widget.name[0] ? cls->widget.name : "-", cls->id, tex_key[0] ? tex_key : "-",
+        min_x, min_y, max_x, max_y, cls->widget.anchor_x, cls->widget.anchor_y);
+}
+
 static Vtx *ui_sw_transform_vertices(
     const Vtx *src, int count, const SrUiTransform *tx, uint32_t comp_w) {
     if (count <= 0) return NULL;
@@ -4939,8 +4959,10 @@ static void draw_prim(uint32_t op) {
                 }
             }
             uint32_t cur_list_addr = ge_debug_context().list_addr;
+            const SrUiWidget *widget = sr_ui_widget_at(
+                ge_debug_context().draw_pc, 0.5f * (min_x + max_x), 0.5f * (min_y + max_y));
             sr_ui_layout_classify(
-                ui_stage, cur_list_addr, key_buf, ge.tex_enable, type,
+                ui_stage, cur_list_addr, widget, key_buf, ge.tex_enable, type,
                 ge.tex_fmt, min_x, min_y, max_x, max_y, &ui_cls);
             has_ui_cls = 1;
 
@@ -4949,6 +4971,7 @@ static void draw_prim(uint32_t op) {
             int routed_ui = split_active && is_display_fb &&
                             ui_cls.layer != SR_UI_LAYER_WORLD_OVERLAY;
 
+            ui_draw_log(&ui_cls, key_buf, vbase, min_x, min_y, max_x, max_y);
             if (telemetry_on) {
                 sr_ui_layout_note_runtime_config(
                     split_active, ui_policy, ui_scale, ui_scale_mode);

@@ -13,6 +13,9 @@ extern "C" {
 #define SR_UI_MAX_RULES 128
 #define SR_UI_MAX_SAMPLES 256
 #define SR_UI_MAX_REGION_HITS 128
+#define SR_UI_MAX_WIDGET_SPANS 512
+#define SR_UI_MAX_WIDGET_PARTS 128
+#define SR_UI_WIDGET_NAME_SIZE 24
 
 enum SrUiAnchor {
     SR_UI_ANCHOR_LT = 0,
@@ -39,6 +42,8 @@ enum SrUiScaleMode {
     SR_UI_SCALE_SHARP_BILINEAR,
     SR_UI_SCALE_STRETCH,
     SR_UI_SCALE_WORLD_OVERLAY,
+    SR_UI_SCALE_WORLD_ANCHOR, /* HUD scale, pinned to the widget's projected world point */
+    SR_UI_SCALE_SCENE,        /* the 3D's own scale, whatever the ui scale: 2D behind a 3D model */
 };
 
 enum SrUiMatchMode {
@@ -46,6 +51,7 @@ enum SrUiMatchMode {
     SR_UI_MATCH_CONTAINS,
     SR_UI_MATCH_INTERSECTS,
     SR_UI_MATCH_FULLSCREEN,
+    SR_UI_MATCH_ANY,
 };
 
 enum SrUiFilterMode {
@@ -59,6 +65,14 @@ enum SrUiLayerPolicy {
     SR_UI_POLICY_ON,
     SR_UI_POLICY_OFF,
 };
+
+/* What the game was drawing when it emitted a run of the display list. */
+typedef struct SrUiWidget {
+    char name[SR_UI_WIDGET_NAME_SIZE];
+    int has_anchor;
+    float anchor_x; /* the world point it follows, projected to 480x272 */
+    float anchor_y;
+} SrUiWidget;
 
 typedef struct SrUiRegionRule {
     char id[48];
@@ -76,6 +90,7 @@ typedef struct SrUiRegionRule {
     float max_w;
     float min_h;
     float max_h;
+    char widget[96]; /* comma-separated widget names, "" = any draw */
 } SrUiRegionRule;
 
 typedef struct SrUiClassification {
@@ -86,6 +101,7 @@ typedef struct SrUiClassification {
     int anchor;
     int scale_mode;
     int layer;
+    SrUiWidget widget; /* name is "" when the draw belongs to no known widget */
 } SrUiClassification;
 
 typedef struct SrUiTransform {
@@ -108,6 +124,7 @@ typedef struct SrUiDrawSample {
     int textured;
     uint32_t tex_fmt;
     char tex_key[48];
+    char widget[SR_UI_WIDGET_NAME_SIZE];
     float min_x;
     float min_y;
     float max_x;
@@ -137,6 +154,7 @@ typedef struct SrUiStats {
     uint64_t fullscreen_fx_draws;
     uint64_t ui_pass_draws;
     uint64_t split_frames;
+    uint64_t split_lost; /* composites dropped before they were presented (their UI is not seen) */
     size_t region_hit_count;
     SrUiRegionHit region_hits[SR_UI_MAX_REGION_HITS];
     size_t sample_count;
@@ -175,8 +193,20 @@ int sr_ui_layout_effective_policy(void);
 int sr_ui_layout_split_active(
     int hor_plus_active, float ui_scale, int ui_scale_mode);
 
+/* The game's 2D nodes, tagged by the host while the guest builds the display list: every draw
+ * whose PRIM command lies between begin and end belongs to that widget. list identifies the
+ * display list buffer; restarting it drops the tags of its previous contents. */
+void sr_ui_widget_begin(uint32_t list, uint32_t address, const SrUiWidget *widget);
+/* Between them: draws centred in box {x0, y0, x1, y1} belong to this other widget instead. */
+void sr_ui_widget_part(const float box[4], const SrUiWidget *widget);
+void sr_ui_widget_end(uint32_t address);
+/* The widget of the PRIM command at address, whose vertices are centred on x, y. NULL = untagged. */
+const SrUiWidget *sr_ui_widget_at(uint32_t address, float x, float y);
+const SrUiWidget *sr_ui_widget_named(const char *name);  /* the one drawn last, or NULL */
+
+/* widget may be NULL. */
 int sr_ui_layout_classify(
-    const char *stage, uint32_t list_addr, const char *tex_key,
+    const char *stage, uint32_t list_addr, const SrUiWidget *widget, const char *tex_key,
     int textured, int prim_type, uint32_t tex_fmt,
     float min_x, float min_y, float max_x, float max_y,
     SrUiClassification *out);
@@ -207,6 +237,7 @@ void sr_ui_layout_record_draw(
 void sr_ui_layout_note_runtime_config(
     int split_active, int layer_policy, float ui_scale, int ui_scale_mode);
 void sr_ui_layout_note_split_frame(uint32_t out_w, uint32_t out_h);
+void sr_ui_layout_note_split_lost(void);
 void sr_ui_layout_get_stats(SrUiStats *out);
 
 #ifdef __cplusplus

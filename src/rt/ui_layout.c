@@ -24,6 +24,27 @@ static SrUiClassification s_current_draw;
 static int s_has_current_draw;
 static SrUiStats s_stats;
 
+typedef struct WidgetSpan {
+    uint32_t list, begin, end;
+    uint32_t serial; /* of its parts */
+    int parts;
+    SrUiWidget widget;
+} WidgetSpan;
+
+typedef struct WidgetPart {
+    uint32_t serial;
+    float box[4];
+    SrUiWidget widget;
+} WidgetPart;
+
+static WidgetSpan s_spans[SR_UI_MAX_WIDGET_SPANS]; /* ring; list 0 = free */
+static size_t s_span_next;
+static WidgetPart s_parts[SR_UI_MAX_WIDGET_PARTS]; /* ring */
+static size_t s_part_next;
+static uint32_t s_span_serial;
+static int s_span_open;
+static uint32_t s_span_list, s_span_last;
+
 static void set_error(
     char *error, size_t error_size, int line,
     const char *msg, const char *detail) {
@@ -212,6 +233,8 @@ const char *sr_ui_scale_mode_name(int scale_mode) {
         case SR_UI_SCALE_SHARP_BILINEAR: return "sharp_bilinear";
         case SR_UI_SCALE_STRETCH: return "stretch";
         case SR_UI_SCALE_WORLD_OVERLAY: return "world_overlay";
+        case SR_UI_SCALE_WORLD_ANCHOR: return "world_anchor";
+        case SR_UI_SCALE_SCENE: return "scene";
         default: return "auto";
     }
 }
@@ -223,6 +246,8 @@ int sr_ui_scale_mode_from_name(const char *name) {
     if (strcmp(name, "sharp_bilinear") == 0) return SR_UI_SCALE_SHARP_BILINEAR;
     if (strcmp(name, "stretch") == 0) return SR_UI_SCALE_STRETCH;
     if (strcmp(name, "world_overlay") == 0) return SR_UI_SCALE_WORLD_OVERLAY;
+    if (strcmp(name, "world_anchor") == 0) return SR_UI_SCALE_WORLD_ANCHOR;
+    if (strcmp(name, "scene") == 0) return SR_UI_SCALE_SCENE;
     return -1;
 }
 
@@ -232,6 +257,7 @@ const char *sr_ui_match_mode_name(int match_mode) {
         case SR_UI_MATCH_CONTAINS: return "contains";
         case SR_UI_MATCH_INTERSECTS: return "intersects";
         case SR_UI_MATCH_FULLSCREEN: return "fullscreen";
+        case SR_UI_MATCH_ANY: return "any";
         default: return "center";
     }
 }
@@ -242,6 +268,7 @@ int sr_ui_match_mode_from_name(const char *name) {
     if (strcmp(name, "contains") == 0) return SR_UI_MATCH_CONTAINS;
     if (strcmp(name, "intersects") == 0) return SR_UI_MATCH_INTERSECTS;
     if (strcmp(name, "fullscreen") == 0) return SR_UI_MATCH_FULLSCREEN;
+    if (strcmp(name, "any") == 0) return SR_UI_MATCH_ANY;
     return -1;
 }
 
@@ -289,23 +316,43 @@ static void rule_init_defaults(SrUiRegionRule *r) {
 
 static void load_builtin_defaults(void) {
     static const SrUiRegionRule k_defaults[] = {
-        { "fullscreen_fx", "*", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_STRETCH, SR_UI_LAYER_FULLSCREEN_FX, SR_UI_MATCH_FULLSCREEN, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "init_help_bar", "init", {150.0f, 225.0f, 375.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "01011b3564bf5756", 1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "init_help_button", "init", {320.0f, 245.0f, 375.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "fb9130f18a7045f0", 1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "title_canvas", "title", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "intermission_canvas", "intermission", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "story_canvas", "pic_story_st00", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "save_canvas", "suspsave,lastsave", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "gameplay_top_left", "gameplay", {0.0f, 0.0f, 160.0f, 90.0f}, SR_UI_ANCHOR_LT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "gameplay_top_right", "gameplay", {320.0f, 0.0f, 480.0f, 90.0f}, SR_UI_ANCHOR_RT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "gameplay_top_center", "gameplay", {160.0f, 0.0f, 320.0f, 70.0f}, SR_UI_ANCHOR_CT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "gameplay_left_mid", "gameplay", {0.0f, 70.0f, 150.0f, 200.0f}, SR_UI_ANCHOR_LM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "gameplay_right_mid", "gameplay", {330.0f, 70.0f, 480.0f, 200.0f}, SR_UI_ANCHOR_RM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "gameplay_bottom", "gameplay", {0.0f, 200.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "st00_overlay_banner", "st00", {60.0f, 100.0f, 420.0f, 155.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "1ea1d569beea36b4", 1, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "st00_overlay_banner_bg", "st00", {0.0f, 100.0f, 480.0f, 155.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "", 0, 300.0f, 0.0f, 0.0f, 0.0f },
-        { "st00_hud_divider", "st00", {0.0f, 184.0f, 480.0f, 190.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "", 0, 0.0f, 0.0f, 0.0f, 0.0f },
-        { "st00_center_world_markers", "st00", {185.0f, 70.0f, 315.0f, 175.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_WORLD_OVERLAY, SR_UI_LAYER_WORLD_OVERLAY, SR_UI_MATCH_CONTAINS, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f },
+        { "fullscreen_fx", "*", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_STRETCH, SR_UI_LAYER_FULLSCREEN_FX, SR_UI_MATCH_FULLSCREEN, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "init_help_bar", "init", {150.0f, 225.0f, 375.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "01011b3564bf5756", 1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "init_help_button", "init", {320.0f, 245.0f, 375.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "fb9130f18a7045f0", 1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "title_canvas", "title", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "intermission_canvas", "intermission", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "story_canvas", "pic_story_st00", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "save_canvas", "suspsave,lastsave", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "panel_on_unit", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_WORLD_ANCHOR, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_unitinfo,lay_unitlife" },
+        { "on_world_point", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_WORLD_ANCHOR, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_posture,popup" },
+        { "life_bars", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_LT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "life_alt,node_84" },
+        { "command_list", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_LT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_sysmenu" },
+        { "rest_counter", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_rest" },
+        { "equipment_right", "gameplay", {240.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_RT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_eq" },
+        { "equipment_left", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_LT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_eq" },
+        { "target_info", "gameplay", {0.0f, 100.0f, 150.0f, 165.0f}, SR_UI_ANCHOR_LT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "node_7fff" },
+        { "action_name_left", "gameplay", {0.0f, 0.0f, 240.0f, 272.0f}, SR_UI_ANCHOR_LM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "node_a4,node_c8" },
+        { "action_name_right", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_RM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "node_a4,node_c8" },
+        { "compass", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_SCENE, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "compass_bg" },
+        { "quick_info", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_RB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_quickinfo" },
+        { "hand_cursor", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "bb67e294a5d25047", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_card" },
+        { "card_preview_footer", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_LM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "b9d075780b2267ac", -1, 40.0f, 0.0f, 0.0f, 0.0f, "lay_card" },
+        { "card_preview", "gameplay", {0.0f, 40.0f, 190.0f, 198.0f}, SR_UI_ANCHOR_LM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_card,node_81" },
+        { "hand", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_card" },
+        { "help_text", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "node_fb,node_fc" },
+        { "talk_portrait_left", "gameplay", {0.0f, 0.0f, 200.0f, 184.0f}, SR_UI_ANCHOR_LB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_demotalk" },
+        { "talk_portrait_right", "gameplay", {280.0f, 0.0f, 480.0f, 184.0f}, SR_UI_ANCHOR_RB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_demotalk" },
+        { "talk_box", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_demotalk" },
+        { "gameplay_dialog", "gameplay", {0.0f, 0.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_ANY, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "lay_codec,mission_st_chg,node_7f" },
+        { "gameplay_top_left", "gameplay", {0.0f, 0.0f, 160.0f, 90.0f}, SR_UI_ANCHOR_LT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "gameplay_top_right", "gameplay", {320.0f, 0.0f, 480.0f, 90.0f}, SR_UI_ANCHOR_RT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "gameplay_top_center", "gameplay", {160.0f, 0.0f, 320.0f, 70.0f}, SR_UI_ANCHOR_CT, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "gameplay_left_mid", "gameplay", {0.0f, 70.0f, 150.0f, 200.0f}, SR_UI_ANCHOR_LM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "gameplay_right_mid", "gameplay", {330.0f, 70.0f, 480.0f, 200.0f}, SR_UI_ANCHOR_RM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "gameplay_bottom", "gameplay", {0.0f, 200.0f, 480.0f, 272.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CENTER, 0u, 0u, "", -1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "st00_overlay_banner", "st00", {60.0f, 100.0f, 420.0f, 155.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "1ea1d569beea36b4", 1, 0.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "st00_overlay_banner_bg", "st00", {0.0f, 100.0f, 480.0f, 155.0f}, SR_UI_ANCHOR_CM, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "", 0, 300.0f, 0.0f, 0.0f, 0.0f, "" },
+        { "st00_hud_divider", "st00", {0.0f, 184.0f, 480.0f, 190.0f}, SR_UI_ANCHOR_CB, SR_UI_SCALE_AUTO, SR_UI_LAYER_UI, SR_UI_MATCH_CONTAINS, 0u, 0u, "", 0, 0.0f, 0.0f, 0.0f, 0.0f, "" },
     };
     size_t n = sizeof(k_defaults) / sizeof(k_defaults[0]);
     s_rule_count = 0;
@@ -321,6 +368,11 @@ void sr_ui_layout_reset_for_test(void) {
     s_stage[0] = '\0';
     memset(&s_current_draw, 0, sizeof(s_current_draw));
     s_has_current_draw = 0;
+    memset(s_spans, 0, sizeof(s_spans));
+    memset(s_parts, 0, sizeof(s_parts));
+    s_span_next = 0;
+    s_span_open = 0;
+    s_span_list = s_span_last = 0u;
     reset_stats_only();
 }
 
@@ -490,6 +542,12 @@ int sr_ui_layout_load_config_text(
                 return 0;
             }
             snprintf(cur.tex_key, sizeof(cur.tex_key), "%s", val);
+        } else if (strcmp(key, "widget") == 0) {
+            if (!val[0] || strlen(val) >= sizeof(cur.widget)) {
+                set_error(error, error_size, line_no, "invalid widget list", val);
+                return 0;
+            }
+            snprintf(cur.widget, sizeof(cur.widget), "%s", val);
         } else if (strcmp(key, "textured") == 0) {
             int bv = 0;
             if (!parse_bool_val(val, &bv)) {
@@ -710,6 +768,91 @@ static int stage_matches_list(const char *stage, const char *list) {
     return 0;
 }
 
+static int widget_matches_list(const SrUiWidget *widget, const char *list) {
+    size_t length;
+    if (!widget || !widget->name[0]) return 0;
+    length = strlen(widget->name);
+    while (*list) {
+        size_t token;
+        list += strspn(list, ", ");
+        token = strcspn(list, ", ");
+        if (token == length && memcmp(list, widget->name, length) == 0) return 1;
+        list += token;
+    }
+    return 0;
+}
+
+/* The guest reaches one buffer through its cached and uncached mirrors. */
+#define LIST_ADDRESS(a) ((a) & 0x1fffffffu)
+
+void sr_ui_widget_begin(uint32_t list, uint32_t address, const SrUiWidget *widget) {
+    WidgetSpan *span = &s_spans[s_span_next];
+    list = LIST_ADDRESS(list);
+    address = LIST_ADDRESS(address);
+    if (!list || !widget) return;
+    if (list != s_span_list || address < s_span_last) {
+        for (size_t i = 0; i < SR_UI_MAX_WIDGET_SPANS; i++)
+            if (s_spans[i].list == list) s_spans[i].list = 0u;
+        s_span_list = list;
+    }
+    s_span_last = address;
+    span->list = list;
+    span->begin = address;
+    span->end = 0xffffffffu;
+    span->serial = ++s_span_serial;
+    span->parts = 0;
+    span->widget = *widget;
+    s_span_open = 1;
+}
+
+void sr_ui_widget_part(const float box[4], const SrUiWidget *widget) {
+    WidgetPart *part = &s_parts[s_part_next];
+    if (!s_span_open) return;
+    part->serial = s_spans[s_span_next].serial;
+    memcpy(part->box, box, sizeof(part->box));
+    part->widget = *widget;
+    s_part_next = (s_part_next + 1u) % SR_UI_MAX_WIDGET_PARTS;
+    s_spans[s_span_next].parts++;
+}
+
+void sr_ui_widget_end(uint32_t address) {
+    if (!s_span_open) return;
+    s_spans[s_span_next].end = LIST_ADDRESS(address);
+    s_span_next = (s_span_next + 1u) % SR_UI_MAX_WIDGET_SPANS;
+    s_span_open = 0;
+}
+
+static const SrUiWidget *span_widget(const WidgetSpan *span, float x, float y) {
+    for (size_t i = 0; span->parts && i < SR_UI_MAX_WIDGET_PARTS; i++) {
+        const WidgetPart *part = &s_parts[i];
+        if (part->serial == span->serial && x >= part->box[0] && y >= part->box[1] &&
+            x <= part->box[2] && y <= part->box[3])
+            return &part->widget;
+    }
+    return &span->widget;
+}
+
+const SrUiWidget *sr_ui_widget_at(uint32_t address, float x, float y) {
+    address = LIST_ADDRESS(address);
+    for (size_t i = 1; i <= SR_UI_MAX_WIDGET_SPANS; i++) {
+        const WidgetSpan *span =
+            &s_spans[(s_span_next + SR_UI_MAX_WIDGET_SPANS - i) % SR_UI_MAX_WIDGET_SPANS];
+        if (span->list && address >= span->begin && address < span->end)
+            return span_widget(span, x, y);
+    }
+    return NULL;
+}
+
+const SrUiWidget *sr_ui_widget_named(const char *name) {
+    for (size_t i = 1; name && i <= SR_UI_MAX_WIDGET_SPANS; i++) {
+        const WidgetSpan *span =
+            &s_spans[(s_span_next + SR_UI_MAX_WIDGET_SPANS - i) % SR_UI_MAX_WIDGET_SPANS];
+        if (span->list && span->end > span->begin && strcmp(span->widget.name, name) == 0)
+            return &span->widget;
+    }
+    return NULL;
+}
+
 static int rect_matches(
     int match_mode, const float rule_rect[4],
     float min_x, float min_y, float max_x, float max_y) {
@@ -718,6 +861,8 @@ static int rect_matches(
     float w = max_x - min_x;
     float h = max_y - min_y;
     switch (match_mode) {
+        case SR_UI_MATCH_ANY:
+            return 1;
         case SR_UI_MATCH_FULLSCREEN:
             return (min_x <= 4.0f && min_y <= 4.0f &&
                     max_x >= 476.0f && max_y >= 268.0f &&
@@ -738,7 +883,7 @@ static int rect_matches(
 }
 
 int sr_ui_layout_classify(
-    const char *stage, uint32_t list_addr, const char *tex_key,
+    const char *stage, uint32_t list_addr, const SrUiWidget *widget, const char *tex_key,
     int textured, int prim_type, uint32_t tex_fmt,
     float min_x, float min_y, float max_x, float max_y,
     SrUiClassification *out) {
@@ -748,6 +893,8 @@ int sr_ui_layout_classify(
     (void)tex_fmt;
     if (!s_initialized) sr_ui_layout_init();
     if (!out) return 0;
+    if (widget) out->widget = *widget;
+    else memset(&out->widget, 0, sizeof(out->widget));
 
     if (w < 0.0f) w = 0.0f;
     if (h < 0.0f) h = 0.0f;
@@ -755,6 +902,7 @@ int sr_ui_layout_classify(
     for (size_t i = 0; i < s_rule_count; i++) {
         const SrUiRegionRule *r = &s_rules[i];
         if (!stage_matches_list(stage, r->screen_id)) continue;
+        if (r->widget[0] && !widget_matches_list(widget, r->widget)) continue;
         if (r->list_addr_min != 0u && list_addr < r->list_addr_min) continue;
         if (r->list_addr_max != 0u && list_addr > r->list_addr_max) continue;
         if (r->textured_filter >= 0 && (textured ? 1 : 0) != r->textured_filter) continue;
@@ -842,6 +990,9 @@ void sr_ui_layout_compute_transform(
             eff_mode = SR_GRAPHICS_UI_SCALE_INTEGER;
         } else if (cls->scale_mode == SR_UI_SCALE_SHARP_BILINEAR) {
             eff_mode = SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR;
+        } else if (cls->scale_mode == SR_UI_SCALE_SCENE) {
+            eff_mode = SR_GRAPHICS_UI_SCALE_AUTO;
+            ui_scale = 1.0f;
         }
         float base_s = ((float)out_h / SR_UI_NATIVE_HEIGHT) * ui_scale;
         float s = base_s;
@@ -859,6 +1010,11 @@ void sr_ui_layout_compute_transform(
         sr_ui_anchor_xy(cls->anchor, &ax, &ay);
         out->scale_x = s;
         out->scale_y = s;
+        if (cls->scale_mode == SR_UI_SCALE_WORLD_ANCHOR && cls->widget.has_anchor) {
+            /* The game keeps a widget on screen when its point is not: so does the clamp. */
+            ax = fminf(fmaxf(cls->widget.anchor_x / SR_UI_NATIVE_WIDTH, 0.0f), 1.0f);
+            ay = fminf(fmaxf(cls->widget.anchor_y / SR_UI_NATIVE_HEIGHT, 0.0f), 1.0f);
+        }
         out->offset_x = ax * ((float)out_w - SR_UI_NATIVE_WIDTH * s);
         out->offset_y = ay * ((float)out_h - SR_UI_NATIVE_HEIGHT * s);
         out->filter_mode = filter;
@@ -966,6 +1122,7 @@ void sr_ui_layout_record_draw(
     float qx1 = floorf(max_x + 0.5f);
     float qy1 = floorf(max_y + 0.5f);
     const char *tk = tex_key ? tex_key : "";
+    const char *widget = cls ? cls->widget.name : "";
 
     for (size_t i = 0; i < s_stats.sample_count; i++) {
         SrUiDrawSample *s = &s_stats.samples[i];
@@ -978,6 +1135,7 @@ void sr_ui_layout_record_draw(
             strcmp(s->screen, screen) == 0 &&
             strcmp(s->region_id, rid) == 0 &&
             strcmp(s->tex_key, tk) == 0 &&
+            strcmp(s->widget, widget) == 0 &&
             fabsf(s->min_x - qx0) <= 1.0f &&
             fabsf(s->min_y - qy0) <= 1.0f &&
             fabsf(s->max_x - qx1) <= 1.0f &&
@@ -1000,6 +1158,7 @@ void sr_ui_layout_record_draw(
         s->textured = textured ? 1 : 0;
         s->tex_fmt = tex_fmt;
         snprintf(s->tex_key, sizeof(s->tex_key), "%s", tk);
+        snprintf(s->widget, sizeof(s->widget), "%s", widget);
         s->min_x = qx0;
         s->min_y = qy0;
         s->max_x = qx1;
@@ -1020,6 +1179,10 @@ void sr_ui_layout_note_split_frame(uint32_t out_w, uint32_t out_h) {
     s_stats.split_frames++;
     s_stats.output_w = out_w;
     s_stats.output_h = out_h;
+}
+
+void sr_ui_layout_note_split_lost(void) {
+    s_stats.split_lost++;
 }
 
 void sr_ui_layout_get_stats(SrUiStats *out) {

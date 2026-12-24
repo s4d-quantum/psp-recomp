@@ -399,6 +399,17 @@ void sr_checkpoint_on_present(
     sha256_init(&sha256_ctx);
     sha256_update(&sha256_ctx, (const uint8_t *)ppm_header, sizeof(ppm_header) - 1u);
 
+    /* SR_FRAME_SNAP_DIR: keep the checkpointed frame, exactly as hashed. */
+    FILE *snap = NULL;
+    const char *frame_dir = getenv("SR_FRAME_SNAP_DIR");
+    if (frame_dir && frame_dir[0]) {
+        char frame_path[1024];
+        int len = snprintf(frame_path, sizeof(frame_path), "%s/frame_%u.ppm", frame_dir, present);
+        if (len > 0 && (size_t)len < sizeof(frame_path)) snap = fopen(frame_path, "wb");
+        if (snap) fwrite(ppm_header, 1, sizeof(ppm_header) - 1u, snap);
+        else fprintf(stderr, "checkpoint: cannot write a frame to %s\n", frame_dir);
+    }
+
     for (int y = 0; y < CKPT_FB_H; y++) {
         for (int x = 0; x < CKPT_FB_W; x++) {
             uint32_t r = 0, g = 0, b = 0;
@@ -494,8 +505,11 @@ void sr_checkpoint_on_present(
             }
         }
         SHAUpdate(&sha1_ctx, row_buf, (int)sizeof(row_buf));
+        if (snap) fwrite(row_buf, 1, sizeof(row_buf), snap);
         sha256_update(&sha256_ctx, row_buf, sizeof(row_buf));
     }
+
+    if (snap) fclose(snap);
 
     uint8_t digest1[20];
     uint8_t digest256[32];
@@ -914,6 +928,7 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
         fprintf(f, "    \"output_width\": %u,\n", ui.output_w);
         fprintf(f, "    \"output_height\": %u,\n", ui.output_h);
         fprintf(f, "    \"split_frames\": %llu,\n", (unsigned long long)ui.split_frames);
+        fprintf(f, "    \"split_lost\": %llu,\n", (unsigned long long)ui.split_lost);
         fprintf(f, "    \"total_through_draws\": %llu,\n", (unsigned long long)ui.total_through_draws);
         fprintf(f, "    \"classified_draws\": %llu,\n", (unsigned long long)ui.classified_draws);
         fprintf(f, "    \"unclassified_draws\": %llu,\n", (unsigned long long)ui.unclassified_draws);
@@ -946,6 +961,8 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
             fprintf(f, ", \"tex_fmt\": %u", ds->tex_fmt);
             fputs(", \"tex_key\": ", f);
             write_json_str(f, ds->tex_key);
+            fputs(", \"widget\": ", f);
+            write_json_str(f, ds->widget);
             fprintf(f, ", \"bbox\": [%.1f, %.1f, %.1f, %.1f]",
                     (double)ds->min_x, (double)ds->min_y,
                     (double)ds->max_x, (double)ds->max_y);
