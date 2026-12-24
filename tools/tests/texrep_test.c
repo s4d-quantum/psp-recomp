@@ -353,9 +353,10 @@ static void test_dump(const char *root) {
     if (f) {
         char line[256], expect[256];
         CHECK(fgets(line, sizeof(line), f) != NULL);
-        CHECK(strcmp(line, "key\tfirst_present\tdraw_count\n") == 0);
+        CHECK(strcmp(line, "key\tfirst_present\tdraw_count\tlast_present\tsrc_size\taddr\n") == 0);
         CHECK(fgets(line, sizeof(line), f) != NULL);
-        snprintf(expect, sizeof(expect), "%s\t10\t3\n", kstr);
+        snprintf(expect, sizeof(expect), "%s\t10\t3\t12\t8x8\t%08x\n", kstr,
+                 (unsigned)SR_PHYS(s_ge.tex_addr));
         CHECK(strcmp(line, expect) == 0);
         CHECK(fgets(line, sizeof(line), f) == NULL);
         fclose(f);
@@ -688,6 +689,30 @@ static void test_reach_pack_and_dump(const char *root) {
     CHECK(sr_texrep_load_file(path, 0, 0, &dec));
     CHECK(dec.width == 32 && dec.height == 24);
     sr_texrep_decoded_free(&dec);
+
+    /* The index gives the declared size and the address, equal for the key it grows to. */
+    sr_texrep_note_reach(&s_ge, 64, 64);
+    CHECK(sr_texrep_resolve(&s_ge, 5) == NULL);
+    sr_texrep_flush_index();
+    {
+        char index[1200], line[256], expect[256], fstr[96];
+        CHECK(sr_texrep_format_key(&full, fstr, sizeof(fstr)));
+        snprintf(index, sizeof(index), "%s/index.tsv", dump);
+        FILE *f = fopen(index, "rb");
+        CHECK(f != NULL);
+        if (f) {
+            unsigned addr = (unsigned)SR_PHYS(s_ge.tex_addr);
+            CHECK(fgets(line, sizeof(line), f) != NULL);
+            CHECK(fgets(line, sizeof(line), f) != NULL);
+            snprintf(expect, sizeof(expect), "%s\t1\t1\t1\t64x64\t%08x\n", kstr, addr);
+            CHECK(strcmp(line, expect) == 0);
+            CHECK(fgets(line, sizeof(line), f) != NULL);
+            snprintf(expect, sizeof(expect), "%s\t5\t1\t5\t64x64\t%08x\n", fstr, addr);
+            CHECK(strcmp(line, expect) == 0);
+            CHECK(fgets(line, sizeof(line), f) == NULL);
+            fclose(f);
+        }
+    }
     sr_texrep_reset_for_test();
 
     /* A pack naming the bounded key: the image covers 32x24 texels (2x scale here). */

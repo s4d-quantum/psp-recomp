@@ -705,6 +705,8 @@ typedef struct DumpEntry {
     SrTexRepKey key;
     char key_str[80];
     uint32_t first_present;
+    uint32_t last_present;
+    uint32_t addr; /* where the texture was when first seen */
     uint64_t draw_count;
 } DumpEntry;
 
@@ -729,7 +731,7 @@ static void dump_grow(void) {
     s_dump_cap = new_cap;
 }
 
-static void dump_note(const SrTexRepKey *key, uint32_t present) {
+static void dump_note(const SrTexRepKey *key, uint32_t addr, uint32_t present) {
     if (!s_dump_cap || (s_dump_count + 1u) * 2u >= s_dump_cap)
         dump_grow();
     if (!s_dump_cap) return;
@@ -742,6 +744,7 @@ static void dump_note(const SrTexRepKey *key, uint32_t present) {
             e->key.width == key->width &&
             e->key.height == key->height) {
             e->draw_count++;
+            if (present > e->last_present) e->last_present = present;
             s_index_dirty = 1;
             return;
         }
@@ -752,6 +755,8 @@ static void dump_note(const SrTexRepKey *key, uint32_t present) {
     e->used = 1;
     e->key = *key;
     e->first_present = present;
+    e->last_present = present;
+    e->addr = addr;
     e->draw_count = 1;
     sr_texrep_format_key(key, e->key_str, sizeof(e->key_str));
     s_dump_count++;
@@ -797,7 +802,9 @@ void sr_texrep_flush_index(void) {
         fprintf(stderr, "texrep: cannot write %s\n", index_path);
         return;
     }
-    fputs("key\tfirst_present\tdraw_count\n", f);
+    /* addr and src_size name the place a texture was drawn from: several contents there mean that
+     * the game rewrites it, a smaller and a larger key of one content that its reach grew. */
+    fputs("key\tfirst_present\tdraw_count\tlast_present\tsrc_size\taddr\n", f);
     if (s_dump_count > 0) {
         const DumpEntry **list =
             (const DumpEntry **)malloc(s_dump_count * sizeof(*list));
@@ -809,10 +816,14 @@ void sr_texrep_flush_index(void) {
             qsort(list, n, sizeof(*list), dump_cmp);
             for (size_t i = 0; i < n; i++) {
                 fprintf(
-                    f, "%s\t%u\t%llu\n",
+                    f, "%s\t%u\t%llu\t%u\t%ux%u\t%08x\n",
                     list[i]->key_str,
                     list[i]->first_present,
-                    (unsigned long long)list[i]->draw_count);
+                    (unsigned long long)list[i]->draw_count,
+                    list[i]->last_present,
+                    list[i]->key.src_width,
+                    list[i]->key.src_height,
+                    list[i]->addr);
             }
             free(list);
         }
@@ -1208,7 +1219,7 @@ static int slot_matches(
 
 static const SrTexRepImage *slot_hit(CacheSlot *slot, uint32_t present) {
     s_l1 = slot;
-    if (s_dump_enabled && !slot->skipped) dump_note(&slot->key, present);
+    if (s_dump_enabled && !slot->skipped) dump_note(&slot->key, SR_PHYS(slot->addr), present);
     if (slot->image) s_stats.replacements++;
     return slot->image;
 }
