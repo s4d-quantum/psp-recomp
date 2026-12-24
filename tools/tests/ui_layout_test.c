@@ -282,7 +282,7 @@ static void test_split_gating_and_telemetry(void) {
 static void test_builtin_defaults(void) {
     SrUiClassification cls;
     sr_ui_layout_reset_for_test();
-    check_true("builtin defaults loaded", sr_ui_layout_rule_count() == 37u);
+    check_true("builtin defaults loaded", sr_ui_layout_rule_count() == 39u);
 
     check_true("init help bar classified",
                sr_ui_layout_classify("init", 0x089b7f80u, NULL,
@@ -364,6 +364,15 @@ static void test_widget_spans(void) {
 }
 
 static void test_widget_rules(void) {
+    static const char *const k_windows[] = {
+        "mission_comp", "maru_eff", "lay_result", "lay_cdget", "lay_msgwin", "lay_cddtl",
+        "node_fd", "lay_centerbtn",
+    };
+    static const char *const k_followers[] = {"lay_posture", "lay_enehelp", "popup", "callout"};
+    static const float k_corners[][2] = {
+        {20.0f, 20.0f}, {240.0f, 20.0f}, {460.0f, 20.0f}, {20.0f, 130.0f}, {240.0f, 130.0f},
+        {460.0f, 130.0f}, {20.0f, 250.0f}, {240.0f, 250.0f}, {460.0f, 250.0f},
+    };
     SrUiWidget panel = {"lay_unitinfo", 1, 120.0f, 80.0f};
     const SrUiWidget unknown = {"lay_unit", 0, 0.0f, 0.0f};
     SrUiClassification cls;
@@ -406,6 +415,40 @@ static void test_widget_rules(void) {
     sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 145.0f, 115.0f, 294.0f, 131.0f, &cls);
     sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &right);
     check_true("submenu stays with its list", memcmp(&tx, &right, sizeof(tx)) == 0);
+
+    /* So do windows, which reach into every region of the screen. */
+    for (size_t i = 0; i < sizeof(k_windows) / sizeof(k_windows[0]); i++) {
+        snprintf(panel.name, sizeof(panel.name), "%s", k_windows[i]);
+        for (size_t j = 0; j < sizeof(k_corners) / sizeof(k_corners[0]); j++) {
+            const float cx = k_corners[j][0], cy = k_corners[j][1];
+            sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, cx - 5.0f, cy - 5.0f,
+                                  cx + 5.0f, cy + 5.0f, &cls);
+            check_true(k_windows[i], strcmp(cls.id, "gameplay_window") == 0 &&
+                                         cls.anchor == SR_UI_ANCHOR_CM);
+        }
+    }
+
+    /* The message over the button prompt is centred like it; the target's data is at the left. */
+    snprintf(panel.name, sizeof(panel.name), "node_7fff");
+    sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 195.0f, 77.0f, 288.0f, 97.0f, &cls);
+    check_true("centred message", strcmp(cls.id, "center_message") == 0);
+    sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 13.0f, 124.0f, 25.0f, 144.0f, &cls);
+    check_true("target data", strcmp(cls.id, "target_info") == 0);
+
+    /* A callout and the sign of an enemy follow the unit. */
+    for (size_t i = 0; i < sizeof(k_followers) / sizeof(k_followers[0]); i++) {
+        snprintf(panel.name, sizeof(panel.name), "%s", k_followers[i]);
+        panel.has_anchor = 1;
+        panel.anchor_x = 360.0f;
+        panel.anchor_y = 100.0f;
+        sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 344.0f, 124.0f, 440.0f, 144.0f,
+                              &cls);
+        sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &tx);
+        sr_ui_layout_map_point(&tx, 344.0f, 124.0f, &x, &y);
+        check_near(k_followers[i], x, 464.0f, 1e-3f); /* 360 -> 480, and 16 to the left of it */
+        check_near(k_followers[i], y, 124.0f, 1e-3f);
+    }
+    panel.has_anchor = 0;
 
     /* Two rules for the card panel compare a texture; keys are needed there and only there. */
     snprintf(panel.name, sizeof(panel.name), "lay_card");
