@@ -11,6 +11,9 @@
 #include "input_config.h"
 #include "input_settings.h"
 #include "fps_counter.h"
+#include "gpu_sdl3vk/present_layout.h"
+#include "pointer_input.h"
+#include "widescreen.h"
 #include "window_mode.h"
 #ifdef SR_SDL3VK
 #include "gpu_sdl3vk/sdl3vk.h"
@@ -116,6 +119,8 @@ static int win_key_down(void *context, int key) {
 static int win_mouse_down(void *context, int button) {
     (void)context;
     int vk = 0;
+    /* While the pointer drives the game, its two buttons must not also press bound pad buttons. */
+    if ((button == SR_MOUSE_LEFT || button == SR_MOUSE_RIGHT) && sr_pointer_active()) return 0;
     switch (button) {
     case SR_MOUSE_LEFT: vk = VK_LBUTTON; break;
     case SR_MOUSE_RIGHT: vk = VK_RBUTTON; break;
@@ -311,12 +316,54 @@ static void gdi_set_fullscreen(HWND h, int on) {
     s_gdi_fullscreen = on;
 }
 
+/* The part of the window that shows the game. The native picture fills all of it. */
+static int gdi_picture_rect(HWND h, SrVkPresentRect *rect) {
+    RECT client;
+    int aspect = sr_graphics_effective_aspect();
+    if (!GetClientRect(h, &client) || client.right <= 0 || client.bottom <= 0) return 0;
+    uint32_t width = (uint32_t)client.right, height = (uint32_t)client.bottom;
+    sr_widescreen_set_output_extent(width, height);
+    aspect = aspect == SR_GRAPHICS_ASPECT_NATIVE
+                 ? SR_GRAPHICS_ASPECT_STRETCH
+                 : sr_widescreen_effective_present_aspect(aspect, width, height);
+    return sr_vk_present_rect_aspect(width, height, aspect, rect);
+}
+
+static void gdi_pointer_motion(HWND h, LPARAM l) {
+    SrVkPresentRect rect;
+    if (!gdi_picture_rect(h, &rect)) return;
+    float u = ((float)(short)LOWORD(l) - (float)rect.x) / (float)rect.width;
+    float v = ((float)(short)HIWORD(l) - (float)rect.y) / (float)rect.height;
+    sr_pointer_host_motion(
+        u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f, u, v, rect.width, rect.height);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_CLOSE || m == WM_DESTROY) { PostQuitMessage(0); return 0; }
     if (m == WM_KEYDOWN && w == VK_ESCAPE) { PostQuitMessage(0); return 0; }
     if (m == WM_KEYDOWN && w == VK_F11 && !(l & (1 << 30))) {
         gdi_set_fullscreen(h, !s_gdi_fullscreen);
         return 0;
+    }
+    switch (m) {
+    case WM_KEYDOWN:
+        if (w == VK_F1) sr_graphics_note_no_overlay();
+        break;
+    case WM_MOUSEMOVE: gdi_pointer_motion(h, l); break;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+        gdi_pointer_motion(h, l);
+        sr_pointer_host_press(m == WM_LBUTTONDOWN ? SR_POINTER_LEFT : SR_POINTER_RIGHT);
+        break;
+    case WM_MOUSEWHEEL:
+        sr_pointer_host_wheel((float)(short)HIWORD(w) / (float)WHEEL_DELTA);
+        break;
+    case WM_KILLFOCUS: sr_pointer_host_clear(); break;
+    case WM_MOUSEACTIVATE:
+        /* The click that brings the window to the front is not meant for the game. */
+        if (LOWORD(l) == HTCLIENT && sr_pointer_active()) return MA_ACTIVATEANDEAT;
+        break;
+    default: break;
     }
     return DefWindowProc(h, m, w, l);
 }
@@ -419,6 +466,7 @@ int gui_init(const char *title) {
         }
         ge_set_backend(s_ge_backend);
         s_d3d12 = 1;
+        sr_graphics_set_features("d3d12", 0u);
         QueryPerformanceFrequency(&s_freq);
         QueryPerformanceCounter(&s_last);
         s_on = 1;
@@ -468,6 +516,10 @@ int gui_init(const char *title) {
                     }
                     ge_set_backend(s_ge_backend);
                 }
+                sr_graphics_set_features(
+                    want_vk ? "vk" : "sw", want_vk
+                        ? SR_GRAPHICS_FEATURE_ALL
+                        : SR_GRAPHICS_FEATURE_ALL & ~SR_GRAPHICS_FEATURE_UI_LAYER);
                 fprintf(stderr, "gui_init: GE backend %s\n",
                         s_ge_backend ? s_ge_backend->name : "sw");
                 return 1;
@@ -515,6 +567,7 @@ int gui_init(const char *title) {
     QueryPerformanceCounter(&s_last);
     s_on = 1;
     pad_init();                            /* XInput / DirectInput controllers */
+    sr_graphics_set_features("sw", SR_GRAPHICS_FEATURE_ASPECT | SR_GRAPHICS_FEATURE_UI_SCALE);
     fprintf(stderr, "gui_init: GE backend sw\n");
     return 1;
 }
@@ -569,7 +622,18 @@ int gui_on(void) { return s_on; }
 uint32_t gui_buttons(void) { return s_buttons; }
 void gui_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
 int gui_pad_present(void) { return s_pad_present; }
-int gui_draws_save_dialog(void) { return 0; }
+int gui_draws_save_dialog(void) {
+#ifdef SR_SDL3VK
+    if (s_on && s_sdl3) return sdl3vk_draws_overlay();
+#endif
+    return 0;
+}
+
+/* The window that a dialog belongs to. The SDL windows are on this thread too. */
+static HWND dialog_owner(void) {
+    return s_hwnd ? s_hwnd : GetActiveWindow();
+}
+
 int gui_message(
     const char *text, int yes_no, int allow_cancel, int default_no) {
     int fallback = yes_no && default_no ? 2 : 1;
@@ -580,9 +644,11 @@ int gui_message(
     else
         flags |= MB_OK;
     if (yes_no && default_no) flags |= MB_DEFBUTTON2;
-    int result = MessageBoxA(
-        s_hwnd, text && text[0] ? text : SR_GAME_TITLE,
-        SR_GAME_TITLE, flags);
+    wchar_t wide[2048] = {0};
+    if (!text || !text[0]) text = SR_GAME_TITLE;
+    if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, (int)(sizeof(wide) / sizeof(wide[0]))))
+        wide[sizeof(wide) / sizeof(wide[0]) - 1u] = 0; /* too long: the start of it */
+    int result = MessageBoxW(dialog_owner(), wide, L"" SR_GAME_TITLE, flags);
     if (result == IDNO) return 2;
     if (result == IDCANCEL) return 3;
     return 1;
@@ -590,14 +656,19 @@ int gui_message(
 int gui_capture_next(const char *path) {
 #ifdef SR_D3D12
     if (s_on && s_d3d12) return ged3d12_capture_next(path);
-#else
-    (void)path;
 #endif
+#ifdef SR_SDL3VK
+    if (s_on && s_sdl3) return sdl3vk_capture_next(path);
+#endif
+    (void)path;
     return 0;
 }
 double gui_last_gpu_ms(void) {
 #ifdef SR_D3D12
     if (s_on && s_d3d12) return ged3d12_last_gpu_ms();
+#endif
+#ifdef SR_SDL3VK
+    if (s_on && s_sdl3) return sdl3vk_last_gpu_ms();
 #endif
     return -1.0;
 }
@@ -605,10 +676,12 @@ int gui_last_gpu_sample(uint64_t *flip, double *milliseconds) {
 #ifdef SR_D3D12
     if (s_on && s_d3d12)
         return ged3d12_last_gpu_sample(flip, milliseconds);
-#else
+#endif
+#ifdef SR_SDL3VK
+    if (s_on && s_sdl3) return sdl3vk_last_gpu_sample(flip, milliseconds);
+#endif
     (void)flip;
     (void)milliseconds;
-#endif
     return 0;
 }
 int gui_thermal_state(void) {
@@ -808,9 +881,18 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
 
     convert_fb(fbaddr, fmt, stride);
     HDC dc = GetDC(s_hwnd);
-    RECT cr; GetClientRect(s_hwnd, &cr);
-    StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, PSP_W, PSP_H,
-                  s_px, &s_bmi, DIB_RGB_COLORS, SRCCOPY);
+    SrVkPresentRect rect;
+    if (gdi_picture_rect(s_hwnd, &rect)) { /* nothing to draw while it is minimized */
+        RECT client;
+        GetClientRect(s_hwnd, &client);
+        int x = (int)rect.x, y = (int)rect.y, w = (int)rect.width, h = (int)rect.height;
+        StretchDIBits(dc, x, y, w, h, 0, 0, PSP_W, PSP_H, s_px, &s_bmi, DIB_RGB_COLORS, SRCCOPY);
+        /* Empty when the picture fills the window. */
+        PatBlt(dc, 0, 0, client.right, y, BLACKNESS);
+        PatBlt(dc, 0, y + h, client.right, client.bottom - y - h, BLACKNESS);
+        PatBlt(dc, 0, y, x, h, BLACKNESS);
+        PatBlt(dc, x + w, y, client.right - x - w, h, BLACKNESS);
+    }
     ReleaseDC(s_hwnd, dc);
 
 #if defined(SR_SDL3VK) || defined(SR_D3D12)

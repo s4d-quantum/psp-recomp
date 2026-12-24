@@ -24,6 +24,7 @@
 #include "vertex.h"
 #include "../graphics_config.h"
 #include "../input_sdl.h"
+#include "../pointer_input.h"
 #include "../window_mode.h"
 extern "C" {
 #include "../recomp.h"
@@ -1708,6 +1709,31 @@ static void toggle_fullscreen(void) {
     }
 }
 
+static void pointer_motion(float window_x, float window_y) {
+    int window_width = 0, window_height = 0, output_width = 0, output_height = 0;
+    GeD3D12PresentViewport layout;
+    if (!SDL_GetWindowSize(s_window, &window_width, &window_height) || window_width <= 0 ||
+        window_height <= 0 ||
+        !SDL_GetWindowSizeInPixels(s_window, &output_width, &output_height) ||
+        output_width <= 0 || output_height <= 0)
+        return;
+    ged3d12_present_viewport((UINT)output_width, (UINT)output_height, &layout);
+    const D3D12_VIEWPORT &picture = layout.viewport;
+    float x = window_x * (float)output_width / (float)window_width;
+    float y = window_y * (float)output_height / (float)window_height;
+    float u = (x - picture.TopLeftX) / picture.Width;
+    float v = (y - picture.TopLeftY) / picture.Height;
+    sr_pointer_host_motion(
+        u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f, u, v,
+        (uint32_t)picture.Width, (uint32_t)picture.Height);
+}
+
+/* While the pointer drives the game, its two buttons must not also press bound pad buttons. */
+static int mouse_binding_down(void *context, int button) {
+    if ((button == SR_MOUSE_LEFT || button == SR_MOUSE_RIGHT) && sr_pointer_active()) return 0;
+    return sr_input_sdl_mouse_down(context, button);
+}
+
 static void poll_input(int *quit) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
@@ -1721,6 +1747,24 @@ static void poll_input(int *quit) {
                 dump_ge_state_hotkey();
             if (event.key.key == SDLK_F11 && !event.key.repeat)
                 toggle_fullscreen();
+            if (event.key.key == SDLK_F1) sr_graphics_note_no_overlay();
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            pointer_motion(event.motion.x, event.motion.y);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            pointer_motion(event.button.x, event.button.y);
+            if (event.button.button == SDL_BUTTON_LEFT)
+                sr_pointer_host_press(SR_POINTER_LEFT);
+            else if (event.button.button == SDL_BUTTON_RIGHT)
+                sr_pointer_host_press(SR_POINTER_RIGHT);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            sr_pointer_host_wheel(
+                event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y);
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            sr_pointer_host_clear();
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
             if (!s_pad) s_pad = SDL_OpenGamepad(event.gdevice.which);
@@ -1741,7 +1785,7 @@ static void poll_input(int *quit) {
     s_pad_present = s_pad != nullptr;
     s_buttons = sr_input_buttons(
         sr_input_sdl_key_down, (void *)keys,
-        sr_input_sdl_mouse_down, &mouse,
+        mouse_binding_down, &mouse,
         s_pad ? sr_input_sdl_pad_down : nullptr, s_pad);
     int key_x = 0;
     int key_y = 0;
