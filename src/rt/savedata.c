@@ -26,6 +26,9 @@
 #include "recomp.h"
 #include "platform.h"
 #include "save_host.h"
+#ifdef _WIN32
+#include "save_dialog_win.h"
+#endif
 #include "savedata.h"
 #include "savedata_crypto.h"
 #include <stdio.h>
@@ -965,9 +968,27 @@ void sr_savedata_dialog_cancel(void) { sr_save_picker_cancel(&s_picker); }
 
 void sr_savedata_dialog_close(void) { s_picker.state = SR_SAVE_PICKER_CLOSED; }
 
+#ifdef _WIN32
+/* The D3D12 and GDI windows cannot draw the list. */
+static int ask_with_window(void) {
+    int index;
+    if (!gui_on() || getenv("SR_NO_DIALOGS")) return 0;
+    index = sr_save_dialog_show(&s_picker);
+    if (index == SR_SAVE_DIALOG_UNAVAILABLE) return 0;
+    if (index >= 0) {
+        sr_save_picker_choose(&s_picker, index);
+        sr_save_picker_answer(&s_picker, 1);
+    } else {
+        sr_save_picker_cancel(&s_picker);
+    }
+    return 1;
+}
+#endif
+
 /* A front-end that cannot draw the list asks about one slot after the other. */
 static void ask_with_messages(void) {
     int saving = s_picker.kind == SR_SAVE_PICKER_SAVE;
+    int attended = gui_on() && !getenv("SR_NO_DIALOGS");
     int asked = 0;
     for (int i = 0; i < s_picker.count; i++) {
         int index = (s_picker.cursor + i) % s_picker.count;
@@ -976,12 +997,17 @@ static void ask_with_messages(void) {
         if (!sr_save_picker_can_choose(&s_picker, index)) continue;
         asked = 1;
         sr_save_host_date(entry->modified, date, sizeof(date));
-        snprintf(text, sizeof(text), "%s slot %s?\n\n%s\n%s\n%s\n\nNo shows the next slot.",
-                 saving ? (entry->exists ? "Overwrite" : "Save to")
-                        : s_picker.kind == SR_SAVE_PICKER_DELETE ? "Delete" : "Load",
-                 entry->name, entry->exists ? entry->title : "(empty)",
-                 entry->exists ? entry->detail : "", entry->exists ? date : "");
-        int answer = gui_message(text, 1, 1, 0);
+        const char *verb = saving ? (entry->exists ? "Overwrite" : "Save to")
+                                  : s_picker.kind == SR_SAVE_PICKER_DELETE ? "Delete" : "Load";
+        if (entry->exists)
+            snprintf(text, sizeof(text), "%s slot %s?\n\n%s\n%s\n%s\n\nNo shows the next slot.",
+                     verb, entry->name, entry->title, entry->detail, date);
+        else
+            snprintf(text, sizeof(text), "%s slot %s?\n\n(empty)\n\nNo shows the next slot.",
+                     verb, entry->name);
+        /* What destroys a save is not the default answer, unless nobody is there to answer. */
+        int destroys = entry->exists && s_picker.kind != SR_SAVE_PICKER_LOAD;
+        int answer = gui_message(text, 1, 1, destroys && attended);
         if (answer == 1) {
             sr_save_picker_choose(&s_picker, index);
             sr_save_picker_answer(&s_picker, 1);
@@ -996,6 +1022,10 @@ static void ask_with_messages(void) {
 int sr_savedata_dialog_update(uint32_t buttons, uint32_t *result) {
     if (gui_draws_save_dialog())
         sr_save_picker_input(&s_picker, buttons);
+#ifdef _WIN32
+    else if (ask_with_window())
+        ; /* answered */
+#endif
     else
         ask_with_messages();
     if (sr_save_picker_is_open(&s_picker)) return 0;
