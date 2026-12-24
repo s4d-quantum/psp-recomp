@@ -135,7 +135,7 @@ static INT_PTR CALLBACK graphics_dialog_proc(
         const char *description =
             "Internal resolution improves geometry and edges. xBRZ improves game textures "
             "on hardware renderers. SMAA smooths the final image. The speeds on the right "
-            "shorten the other side's turn and parts of each action.";
+            "shorten the parts in which you only wait.";
         char label[64];
 
         context = (GraphicsDialogContext *)lparam;
