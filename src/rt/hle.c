@@ -15,6 +15,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "log_file.h"
 #include "audio.h"
 #include "audio_compress.h"
 #include "checkpoint.h"
@@ -3024,13 +3025,13 @@ static uint32_t h_CtrlButtons(void) {
                         } else {
                             fprintf(stderr, "SR_PADSCRIPT: malformed line: %s", line);
                             fclose(fp);
-                            _Exit(2);
+                            sr_log_exit(2);
                         }
                     }
                     fclose(fp);
                 } else {
                     fprintf(stderr, "SR_PADSCRIPT: cannot open %s\n", sp);
-                    _Exit(2);
+                    sr_log_exit(2);
                 }
             }
         }
@@ -3128,13 +3129,13 @@ void sr_ctrl_sample(void) {
                 fprintf(
                     stderr,
                     "SR_ANALOG and SR_ANALOG_SCRIPT cannot be used together\n");
-                _Exit(2);
+                sr_log_exit(2);
             }
             if (script_path && script_path[0]) {
                 if (!sr_analog_script_load(
                         &script, script_path, error, sizeof(error))) {
                     fprintf(stderr, "SR_ANALOG_SCRIPT: %s\n", error);
-                    _Exit(2);
+                    sr_log_exit(2);
                 }
                 script_enabled = 1;
                 fprintf(
@@ -3150,7 +3151,7 @@ void sr_ctrl_sample(void) {
                         stderr,
                         "SR_ANALOG: expected <0..255>,<0..255>, got %s\n",
                         value);
-                    _Exit(2);
+                    sr_log_exit(2);
                 }
                 scripted_lx = (uint8_t)x;
                 scripted_ly = (uint8_t)y;
@@ -3276,7 +3277,7 @@ static void frame_capture_fail(const char *message, const char *detail) {
     fprintf(stderr, "golden-frame capture: %s%s%s\n",
             message, detail ? ": " : "", detail ? detail : "");
     fflush(stderr);
-    _Exit(2);
+    sr_log_exit(2);
 }
 
 static void frame_capture_init(void) {
@@ -3449,14 +3450,14 @@ static int present_capture_requested(uint32_t present) {
                     "SR_FBCAPTURE_PRESENTS: expected comma-separated positive "
                     "integers, got %s\n",
                     setting);
-                _Exit(2);
+                sr_log_exit(2);
             }
             if (count == MAX_PRESENT_CAPTURES) {
                 fprintf(
                     stderr,
                     "SR_FBCAPTURE_PRESENTS: at most %d captures are supported\n",
                     MAX_PRESENT_CAPTURES);
-                _Exit(2);
+                sr_log_exit(2);
             }
             for (int i = 0; i < count; i++) {
                 if (values[i] == (uint32_t)parsed) {
@@ -3464,7 +3465,7 @@ static int present_capture_requested(uint32_t present) {
                         stderr,
                         "SR_FBCAPTURE_PRESENTS: duplicate presentation %lu\n",
                         parsed);
-                    _Exit(2);
+                    sr_log_exit(2);
                 }
             }
             values[count++] = (uint32_t)parsed;
@@ -3474,7 +3475,7 @@ static int present_capture_requested(uint32_t present) {
                     stderr,
                     "SR_FBCAPTURE_PRESENTS: trailing comma in %s\n",
                     setting);
-                _Exit(2);
+                sr_log_exit(2);
             }
         }
     }
@@ -3507,7 +3508,7 @@ static uint32_t env_present_value(
     unsigned long parsed = strtoul(value, &end, 10);
     if (!end || *end || parsed > UINT32_MAX) {
         fprintf(stderr, "%s: expected an unsigned integer, got %s\n", name, value);
-        _Exit(2);
+        sr_log_exit(2);
     }
     return (uint32_t)parsed;
 }
@@ -3538,7 +3539,7 @@ static void present_perf_init(void) {
                 "SR_PERF_FRAME_BUDGET_MS: expected a number in "
                 "(0, 1000], got %s\n",
                 frame_budget);
-            _Exit(2);
+            sr_log_exit(2);
         }
     }
     s_present_perf.trace_stalls = getenv("SR_TRACE_STALLS") ? 1 : 0;
@@ -3551,7 +3552,7 @@ static void present_perf_init(void) {
             fprintf(
                 stderr, "SR_SLOW_FRAME_MS: expected a positive number, got %s\n",
                 slow_frame);
-            _Exit(2);
+            sr_log_exit(2);
         }
     }
     const char *minimum_fps = getenv("SR_PERF_MIN_FPS");
@@ -3562,7 +3563,7 @@ static void present_perf_init(void) {
             fprintf(
                 stderr, "SR_PERF_MIN_FPS: expected a positive number, got %s\n",
                 minimum_fps);
-            _Exit(2);
+            sr_log_exit(2);
         }
     }
     if (!s_present_perf.window ||
@@ -3570,7 +3571,7 @@ static void present_perf_init(void) {
         fprintf(
             stderr, "SR_PERF_WINDOW: expected 1..%u, got %u\n",
             PRESENT_PERF_MAX_SAMPLES, s_present_perf.window);
-        _Exit(2);
+        sr_log_exit(2);
     }
     if (file_path && file_path[0]) {
         s_present_perf.file = fopen(file_path, "wb");
@@ -3631,7 +3632,7 @@ static void present_perf_init(void) {
                 stderr,
                 "SR_PERF_FILE: cannot create %s\n",
                 file_path);
-            _Exit(2);
+            sr_log_exit(2);
         }
     }
     QueryPerformanceFrequency(&s_present_perf.frequency);
@@ -4183,7 +4184,7 @@ static void runtime_exit_cleanly(int code) {
     gui_shutdown();
     sr_trace_close();
     fflush(stderr);
-    _Exit(code);
+    sr_log_exit(code);
 }
 
 static int s_capture_waits;  /* a frame capture takes the next present */
@@ -5551,7 +5552,7 @@ void sr_syscall_lib(CpuState *s, const char *library, uint32_t nid) {
             sr_checkpoint_write(s_present_count, 7);
             sr_trace_close();
             fflush(stderr);
-            _Exit(7);
+            sr_log_exit(7);
         }
         longjmp(g_hle_jmp, 1);
     }

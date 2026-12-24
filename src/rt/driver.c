@@ -20,6 +20,8 @@
 #endif
 #include "graphics_config.h"
 #include "checkpoint.h"
+#include "crash_report.h"
+#include "diagnostics.h"
 #include "texrep.h"
 #include "graphics_settings.h"
 #include "input_config.h"
@@ -43,10 +45,10 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include "macos_app.h"
-#elif defined(__linux__)
-#include <signal.h>
-#include <ucontext.h>
-#include <unistd.h>
+#endif
+
+#if defined(SR_SDL3VK) && !defined(_WIN32) && !defined(__APPLE__)
+#include <SDL3/SDL.h>
 #endif
 
 #ifndef SR_GAME_TITLE
@@ -66,85 +68,6 @@
 void sr_register_all(void);
 #ifdef SR_MODULE_POLICY_INIT
 void SR_MODULE_POLICY_INIT(void);
-#endif
-
-/* Last-resort crash reporter: a silent host fault (access violation etc.) otherwise kills
- * the process with nothing in the log. Maps a faulting address inside the guest arena back
- * to its guest address. */
-#ifdef _WIN32
-static LONG WINAPI sr_crash_filter(EXCEPTION_POINTERS *ep) {
-    EXCEPTION_RECORD *er = ep->ExceptionRecord;
-    fprintf(stderr, "HOST CRASH: exception 0x%08lx at host %p\n",
-            er->ExceptionCode, er->ExceptionAddress);
-    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
-        const uint8_t *fa = (const uint8_t *)er->ExceptionInformation[1];
-        fprintf(stderr, "  %s of host %p", er->ExceptionInformation[0] ? "write" : "read", fa);
-        if (g_mem && fa >= g_mem - 0x04000000 && fa < g_mem + 0x04000000)
-            fprintf(stderr, " (guest 0x%08x)", (uint32_t)(fa - g_mem) + 0x08000000u);
-        fprintf(stderr, "\n");
-    }
-    fflush(stderr);
-    sr_log_flush();
-    return EXCEPTION_CONTINUE_SEARCH;   /* still crash (after reporting) */
-}
-#elif defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define SR_HAVE_ASAN 1
-#endif
-#endif
-#ifndef SR_HAVE_ASAN
-static void sr_write_str(const char *s) {
-    if (!s) return;
-    size_t n = strlen(s);
-    (void)!write(STDERR_FILENO, s, n);
-}
-
-static void sr_write_hex(uintptr_t v) {
-    static const char digits[] = "0123456789abcdef";
-    char buf[2 + sizeof(uintptr_t) * 2 + 1];
-    buf[0] = '0';
-    buf[1] = 'x';
-    for (int i = (int)(sizeof(uintptr_t) * 2) - 1; i >= 0; i--) {
-        buf[2 + i] = digits[v & 0xfu];
-        v >>= 4;
-    }
-    buf[2 + sizeof(uintptr_t) * 2] = '\0';
-    sr_write_str(buf);
-}
-
-static void sr_crash_sigaction(int sig, siginfo_t *info, void *ctx) {
-    const uint8_t *fa = info ? (const uint8_t *)info->si_addr : NULL;
-    uintptr_t pc = 0;
-#if defined(__x86_64__)
-    if (ctx) {
-        const ucontext_t *uc = (const ucontext_t *)ctx;
-        pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
-    }
-#elif defined(__aarch64__)
-    if (ctx) {
-        const ucontext_t *uc = (const ucontext_t *)ctx;
-        pc = (uintptr_t)uc->uc_mcontext.pc;
-    }
-#else
-    (void)ctx;
-#endif
-    sr_write_str("HOST CRASH: signal ");
-    sr_write_hex((uintptr_t)sig);
-    sr_write_str(" at host ");
-    sr_write_hex(pc);
-    sr_write_str("\n  fault addr ");
-    sr_write_hex((uintptr_t)fa);
-    if (g_mem && fa >= g_mem - 0x04000000 && fa < g_mem + 0x04000000) {
-        sr_write_str(" (guest ");
-        sr_write_hex((uintptr_t)((uint32_t)(fa - g_mem) + 0x08000000u));
-        sr_write_str(")");
-    }
-    sr_write_str("\n");
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
-#endif
 #endif
 
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -241,6 +164,8 @@ static void seed_from_init(const char *trace_path, CpuState *s) {
     if (mem_lines) fprintf(stderr, "seed: %d memory lines from %s\n", mem_lines, trace_path);
 }
 
+static int s_player_run;   /* started to play, not by a tool */
+
 static void launch_error(const char *message) {
 #ifdef _WIN32
     MessageBoxA(
@@ -250,6 +175,11 @@ static void launch_error(const char *message) {
     sr_macos_show_error("Cannot Launch Game", message);
 #else
     fprintf(stderr, "Cannot Launch Game: %s\n", message);
+#ifdef SR_SDL3VK
+    /* Started from a desktop there is no terminal to read. */
+    if (s_player_run && !getenv("SR_NO_DIALOGS"))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cannot Launch Game", message, NULL);
+#endif
 #endif
 }
 
@@ -290,6 +220,8 @@ static void set_environment(const char *name, const char *value) {
  *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
  *   --saves <command>    list, back up, restore, export or import saves instead of running the
  *                        game; everything after it belongs to the command (save_host.h)
+ *   --diagnostics [file] pack the logs, settings and a description of this computer into a zip file
+ *                        for a bug report instead of running the game; the last option (diagnostics.h)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
     int argc, char **argv, const char **log_path,
@@ -450,6 +382,8 @@ static int take_player_options(
             set_environment("SR_TEXREP_ALLOW_VRAM", "1");
             continue;
         }
+        if (strcmp(name, "--diagnostics") == 0)
+            exit(sr_diagnostics_command(argc - i - 1, argv + i + 1));
         if (strcmp(name, "--saves") == 0)
             exit(sr_save_host_command(argc - i - 1, argv + i + 1));
         if (strcmp(name, "--fullscreen") == 0) {
@@ -474,20 +408,10 @@ static int take_player_options(
     return kept;
 }
 
-static void start_log(const char *requested) {
-    char module[SR_PATH_MAX];
-    char name[64] = "game";
-    const char *path = requested;
-    if (sr_executable_path(module, sizeof(module))) {
-        const char *base = strrchr(module, '/');
-        const char *back = strrchr(module, '\\');
-        char *dot;
-        if (back && (!base || back > base)) base = back;
-        snprintf(name, sizeof(name), "%s", base ? base + 1 : module);
-        dot = strrchr(name, '.');
-        if (dot) *dot = 0;
-    }
-    if (!path) path = sr_log_default_path(name);
+static void start_log(const char *requested, int player_run) {
+    char name[64];
+    sr_log_program_name(name, sizeof(name));
+    const char *path = requested ? requested : sr_log_default_path(name, player_run);
     if (path) sr_log_start(path);
 }
 
@@ -503,21 +427,9 @@ int main(int argc, char **argv) {
     int headless = 0;
     const char *renderer = "sw";
 
-#ifdef _WIN32
-    SetUnhandledExceptionFilter(sr_crash_filter);
-#elif defined(__APPLE__)
+    sr_crash_report_install();
+#ifdef __APPLE__
     sr_macos_prepare_runtime();
-#elif defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(SR_HAVE_ASAN)
-    {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = sr_crash_sigaction;
-        sa.sa_flags = SA_SIGINFO;
-        sigaction(SIGSEGV, &sa, NULL);
-        sigaction(SIGBUS, &sa, NULL);
-        sigaction(SIGILL, &sa, NULL);
-        sigaction(SIGFPE, &sa, NULL);
-    }
 #endif
 
     argc = take_player_options(argc, argv, &log_path, &headless, &renderer);
@@ -585,7 +497,7 @@ int main(int argc, char **argv) {
         long len;
         uint8_t *img;
         const char *open_path = image_path;
-        start_log(log_path);
+        start_log(log_path, 0);
         if (!sr_resource_path(
                 SR_CONFIG_BOOT_IMAGE,
                 image_path,
@@ -629,13 +541,18 @@ int main(int argc, char **argv) {
 #endif
     }
 
+#ifdef __linux__
+    /* Started without arguments, as from a desktop entry: play with the saved settings. */
+    if (argc == 1) configured_launch = 1;
+#endif
     if (configured_launch) {
 #ifdef SR_CONFIG_BOOT_IMAGE
             char image_path[MAX_PATH];
             char path_error[256];
             long len;
             uint8_t *img;
-            start_log(log_path);
+            s_player_run = 1;
+            start_log(log_path, 1);
             if (!sr_resource_path(
                     SR_CONFIG_BOOT_IMAGE,
                     image_path,
@@ -670,7 +587,7 @@ int main(int argc, char **argv) {
 
     /* Normal runtime path: the generated image is already rebased and relocated by prxload.py. */
     if (argc >= 6 && strcmp(argv[1], "--boot") == 0) {
-        start_log(log_path);
+        start_log(log_path, 0);
         if (!sr_startup_validate()) return 2;
         long len;
         uint8_t *img = read_file(argv[2], &len);

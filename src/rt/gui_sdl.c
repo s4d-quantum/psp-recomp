@@ -1,4 +1,5 @@
 #include "recomp.h"
+#include "log_file.h"
 #include "savedata.h"
 
 #include "fps_counter.h"
@@ -377,7 +378,7 @@ void gui_present(uint32_t address, int format, uint32_t stride) {
     if (shown < -1) {
         fprintf(stderr, "gui_present: Vulkan backend failed\n");
         gui_shutdown();
-        _Exit(2);
+        sr_log_exit(2);
     }
     if (shown == -1) {
         convert_framebuffer(address, format, stride);
@@ -385,12 +386,12 @@ void gui_present(uint32_t address, int format, uint32_t stride) {
         if (shown < 0) {
             fprintf(stderr, "gui_present: Vulkan presenter failed\n");
             gui_shutdown();
-            _Exit(2);
+            sr_log_exit(2);
         }
     }
     if (!shown) {
         gui_shutdown();
-        _Exit(0);
+        sr_log_exit(0);
     }
     s_buttons = sdl3vk_buttons();
     sdl3vk_analog(&s_lx, &s_ly);

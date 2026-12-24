@@ -1,6 +1,7 @@
 /* Runtime implementation. See recomp.h. */
 
 #include "recomp.h"
+#include "log_file.h"
 #include "checkpoint.h"
 #include "perf_stats.h"
 #include "settings_path.h"
@@ -1025,7 +1026,7 @@ void sr_end(const CpuState *s, uint32_t mem_addr, int mem_size) {
             fprintf(stderr, "trace: wrote RAM snapshot %s\n", ram_path);
         }
         fflush(stderr);
-        _Exit(0);
+        sr_log_exit(0);
     }
     /* Safety: a correct run stops at the HLE boundary. An unbounded trace means the
      * generated code is looping (a codegen bug) -- fail loudly instead of filling the disk. */

@@ -4,6 +4,7 @@
 #ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "log_file.h"
 #include "savedata.h"
 #include "graphics_config.h"
 #include "graphics_settings.h"
@@ -704,13 +705,13 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             if (s_ge_backend->shutdown) s_ge_backend->shutdown();
             ge_set_backend(NULL);
             s_ge_backend = NULL;
-            _Exit(2);
+            sr_log_exit(2);
         }
         if (shown == 0) {
             if (s_ge_backend->shutdown) s_ge_backend->shutdown();
             ge_set_backend(NULL);
             s_ge_backend = NULL;
-            _Exit(0);
+            sr_log_exit(0);
         }
         s_buttons = ged3d12_buttons();
         ged3d12_analog(&s_lx, &s_ly);
@@ -731,7 +732,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             ge_set_backend(NULL);
             s_ge_backend = NULL;
             sdl3vk_shutdown();
-            _Exit(2);
+            sr_log_exit(2);
         }
         if (shown == -1) {
             convert_fb(fbaddr, fmt, stride);
@@ -742,7 +743,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
                 ge_set_backend(NULL);
                 s_ge_backend = NULL;
                 sdl3vk_shutdown();
-                _Exit(2);
+                sr_log_exit(2);
             }
         }
         if (shown == 0) {
@@ -750,7 +751,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             ge_set_backend(NULL);
             s_ge_backend = NULL;
             sdl3vk_shutdown();
-            _Exit(0);
+            sr_log_exit(0);
         }
         s_buttons = sdl3vk_buttons();
         sdl3vk_analog(&s_lx, &s_ly);
@@ -761,7 +762,7 @@ void gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
 
     MSG msg;
     while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) {
-        if (msg.message == WM_QUIT) { _Exit(0); }
+        if (msg.message == WM_QUIT) { sr_log_exit(0); }
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }

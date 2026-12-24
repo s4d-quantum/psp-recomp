@@ -15,6 +15,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "log_file.h"
 #include "graphics_config.h"
 #include "perf_stats.h"
 #include "platform.h"
@@ -233,7 +234,7 @@ static void pace_setup(void) {
                 stderr,
                 "SR_FAST_FORWARD_PRESENT: expected a positive presentation, got %s\n",
                 fast_forward);
-            _Exit(2);
+            sr_log_exit(2);
         }
         s_fast_forward_present = (uint32_t)parsed;
     } else {
