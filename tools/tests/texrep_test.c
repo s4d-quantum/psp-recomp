@@ -868,6 +868,59 @@ static void test_prefer_bc_and_stats(const char *root) {
     }
 }
 
+/* A pack can only replace textures of a format and size it has a picture of; the others are not
+ * hashed. */
+static void test_size_filter(const char *root) {
+    char pack[1024], empty[1024], dump[1024], path[1200], kstr[96];
+    join(pack, sizeof(pack), root, "pack_sizes");
+    join(empty, sizeof(empty), root, "pack_empty");
+    join(dump, sizeof(dump), root, "dump_sizes");
+    CHECK(test_mkdir(pack) == 0 && test_mkdir(empty) == 0);
+    SrTexRepStats st;
+    SrTexRepKey key;
+
+    bind_rgba_texture(64, 64, 64);
+    fill_texture(64, 64, 64, 0x1234u);
+    CHECK(sr_texrep_configure_for_test(NULL, empty, 0));
+    CHECK(sr_texrep_resolve(&s_ge, 1) == NULL);
+    sr_texrep_get_stats(&st);
+    CHECK(st.lookups == 1 && st.full_hashes == 0 && st.size_skipped == 1);
+    sr_texrep_note_reach(&s_ge, 32, 24);
+    CHECK(sr_texrep_compute_key(&s_ge, &key));
+    CHECK(sr_texrep_format_key(&key, kstr, sizeof(kstr)));
+    sr_texrep_reset_for_test();
+
+    /* The pack has a picture for 32x24 texels of 8888. */
+    snprintf(path, sizeof(path), "%s/%s.png", pack, kstr);
+    CHECK(write_flat_png(path, 64, 48, 0xFF00FF00u));
+    CHECK(sr_texrep_configure_for_test(NULL, pack, 0));
+    CHECK(sr_texrep_resolve(&s_ge, 1) == NULL);          /* 64x64 so far: not in the pack */
+    sr_texrep_get_stats(&st);
+    CHECK(st.full_hashes == 0 && st.size_skipped == 1);
+    sr_texrep_note_reach(&s_ge, 32, 24);                 /* now it is, in the same epoch */
+    CHECK(sr_texrep_resolve(&s_ge, 1) != NULL);
+    sr_texrep_get_stats(&st);
+    CHECK(st.full_hashes == 1 && st.size_skipped == 1);
+    sr_texrep_note_reach(&s_ge, 64, 64);                 /* drawn whole: no longer */
+    CHECK(sr_texrep_resolve(&s_ge, 1) == NULL);
+    sr_texrep_get_stats(&st);
+    CHECK(st.full_hashes == 1 && st.size_skipped == 2);
+    s_ge.tex_fmt = 2;                                    /* 32x24, but another format */
+    sr_texrep_note_reach(&s_ge, 32, 24);
+    CHECK(sr_texrep_resolve(&s_ge, 1) == NULL);
+    sr_texrep_get_stats(&st);
+    CHECK(st.full_hashes == 1 && st.size_skipped == 3);
+    sr_texrep_reset_for_test();
+
+    /* A dump wants every texture, whatever the pack has. */
+    bind_rgba_texture(64, 64, 64);
+    CHECK(sr_texrep_configure_for_test(dump, empty, 0));
+    CHECK(sr_texrep_resolve(&s_ge, 1) == NULL);
+    sr_texrep_get_stats(&st);
+    CHECK(st.full_hashes == 1 && st.size_skipped == 0 && st.dumped == 1);
+    sr_texrep_reset_for_test();
+}
+
 int main(void) {
     g_mem = (uint8_t *)calloc(1, TEST_RAM_BYTES);
     if (!g_mem) return 2;
@@ -888,6 +941,7 @@ int main(void) {
     test_reach_keys(root);
     test_reach_pack_and_dump(root);
     test_prefer_bc_and_stats(root);
+    test_size_filter(root);
 
     free(g_mem);
     if (s_failures) {

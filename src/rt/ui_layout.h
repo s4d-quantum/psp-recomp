@@ -204,7 +204,12 @@ void sr_ui_widget_end(uint32_t address);
 const SrUiWidget *sr_ui_widget_at(uint32_t address, float x, float y);
 const SrUiWidget *sr_ui_widget_named(const char *name);  /* the one drawn last, or NULL */
 
-/* widget may be NULL. */
+/* Whether a rule for this draw compares its texture's key: only then does classify need one.
+ * widget may be NULL. */
+int sr_ui_layout_wants_tex_key(const char *stage, const SrUiWidget *widget);
+
+/* widget may be NULL. tex_key: of the whole declared texture (sr_texrep_compute_full_key), so
+ * that rules match with and without a texture pack; "" when no rule wants one. */
 int sr_ui_layout_classify(
     const char *stage, uint32_t list_addr, const SrUiWidget *widget, const char *tex_key,
     int textured, int prim_type, uint32_t tex_fmt,

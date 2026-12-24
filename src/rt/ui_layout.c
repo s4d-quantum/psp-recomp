@@ -882,6 +882,19 @@ static int rect_matches(
     }
 }
 
+int sr_ui_layout_wants_tex_key(const char *stage, const SrUiWidget *widget) {
+    if (!s_initialized) sr_ui_layout_init();
+    for (size_t i = 0; i < s_rule_count; i++) {
+        const SrUiRegionRule *r = &s_rules[i];
+        if (r->tex_key[0] && r->textured_filter != 0 &&
+            stage_matches_list(stage, r->screen_id) &&
+            (!r->widget[0] || widget_matches_list(widget, r->widget))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int sr_ui_layout_classify(
     const char *stage, uint32_t list_addr, const SrUiWidget *widget, const char *tex_key,
     int textured, int prim_type, uint32_t tex_fmt,

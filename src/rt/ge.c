@@ -1941,17 +1941,22 @@ static size_t s_ui_sw_vertex_capacity;
 
 /* SR_UI_DRAW_LOG=<file>: one line per classified through-mode draw, with the address of its
  * PRIM command and vertices, to find the guest code that emitted it. */
+static FILE *ui_draw_log_file(void) {
+    static int opened;
+    static FILE *file;
+    if (!opened) {
+        const char *path = getenv("SR_UI_DRAW_LOG");
+        file = path && path[0] ? fopen(path, "w") : NULL;
+        opened = 1;
+    }
+    return file;
+}
+
 static void ui_draw_log(
     const SrUiClassification *cls, const char *tex_key, uint32_t vertices,
     float min_x, float min_y, float max_x, float max_y) {
-    static int state = -1;
-    static FILE *file;
-    if (state < 0) {
-        const char *path = getenv("SR_UI_DRAW_LOG");
-        file = path && path[0] ? fopen(path, "w") : NULL;
-        state = file != NULL;
-    }
-    if (!state) return;
+    FILE *file = ui_draw_log_file();
+    if (!file) return;
     fprintf(
         file, "%u\t0x%08x\t0x%08x\t%s\t%s\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\n",
         sr_present_count(), ge_debug_context().draw_pc, vertices,
@@ -4960,20 +4965,22 @@ static void draw_prim(uint32_t op) {
                 if (cached[i].y < min_y) min_y = cached[i].y;
                 if (cached[i].y > max_y) max_y = cached[i].y;
             }
-            char key_buf[64];
-            key_buf[0] = '\0';
-            if (ge.tex_enable && (g_sr_texrep_active || telemetry_on) &&
-                (ge.tex_addr & 0x0f000000u) != 0x04000000u) {
-                SrTexRepKey tkey;
-                if (sr_texrep_compute_key(&ge, &tkey)) {
-                    sr_texrep_format_key(&tkey, key_buf, sizeof(key_buf));
-                }
-            }
             uint32_t cur_list_addr = ge_debug_context().list_addr;
             const SrUiWidget *widget = sr_ui_widget_at(
                 ge_debug_context().draw_pc, 0.5f * (min_x + max_x), 0.5f * (min_y + max_y));
+            /* key_buf is for reports, rule_key for rules. Hashing a texture for every 2D draw
+             * is not free, so only do it when somebody looks at the result. */
+            char key_buf[64] = "", rule_key[64] = "";
+            if (ge.tex_enable && (ge.tex_addr & 0x0f000000u) != 0x04000000u) {
+                SrTexRepKey tkey;
+                if ((telemetry_on || ui_draw_log_file()) && sr_texrep_compute_key(&ge, &tkey))
+                    sr_texrep_format_key(&tkey, key_buf, sizeof(key_buf));
+                if (sr_ui_layout_wants_tex_key(ui_stage, widget) &&
+                    sr_texrep_compute_full_key(&ge, &tkey))
+                    sr_texrep_format_key(&tkey, rule_key, sizeof(rule_key));
+            }
             sr_ui_layout_classify(
-                ui_stage, cur_list_addr, widget, key_buf, ge.tex_enable, type,
+                ui_stage, cur_list_addr, widget, rule_key, ge.tex_enable, type,
                 ge.tex_fmt, min_x, min_y, max_x, max_y, &ui_cls);
             has_ui_cls = 1;
 

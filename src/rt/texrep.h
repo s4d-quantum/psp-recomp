@@ -49,6 +49,7 @@ typedef struct SrTexRepStats {
     uint64_t vram_skipped;
     uint64_t reach_growths;  /* a draw sampled beyond the known reach of its texture */
     uint64_t legacy_hits;    /* replacement found only under the full-size (pre-T9) key */
+    uint64_t size_skipped;   /* not hashed: the pack has nothing of this format and size */
     uint64_t bc_uploads;     /* replacements uploaded directly as BC1/BC3/BC7 blocks */
 } SrTexRepStats;
 

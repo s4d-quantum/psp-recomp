@@ -407,6 +407,18 @@ static void test_widget_rules(void) {
     sr_ui_layout_compute_transform(&cls, 640u, 272u, 1.0f, 0, &right);
     check_true("submenu stays with its list", memcmp(&tx, &right, sizeof(tx)) == 0);
 
+    /* Two rules for the card panel compare a texture; keys are needed there and only there. */
+    snprintf(panel.name, sizeof(panel.name), "lay_card");
+    check_true("card panel wants a key", sr_ui_layout_wants_tex_key("st01", &panel));
+    sr_ui_layout_classify(
+        "st01", 0u, &panel, "bb67e294a5d25047_0000000000000000_t4_32x32", 1, 6, 4,
+        200.0f, 200.0f, 220.0f, 220.0f, &cls);
+    check_true("rule by texture", strcmp(cls.id, "hand_cursor") == 0);
+    check_true("not in other stages", !sr_ui_layout_wants_tex_key("title", &panel));
+    snprintf(panel.name, sizeof(panel.name), "lay_sysmenu");
+    check_true("menu wants no key", !sr_ui_layout_wants_tex_key("st01", &panel));
+    check_true("untagged draw wants no key", !sr_ui_layout_wants_tex_key("st01", NULL));
+
     /* The compass cube is 3D: what is behind it does not take the ui scale. */
     snprintf(panel.name, sizeof(panel.name), "compass_bg");
     sr_ui_layout_classify("st01", 0u, &panel, "", 1, 6, 4, 60.0f, 226.0f, 107.0f, 266.0f, &cls);

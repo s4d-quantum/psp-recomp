@@ -1213,6 +1213,15 @@ static const SrTexRepImage *slot_hit(CacheSlot *slot, uint32_t present) {
     return slot->image;
 }
 
+/* Whether the pack could have a picture for the texture: a key names the format and the size,
+ * either the sampled reach or (packs made before it) the declared size. */
+static int pack_may_have(const GeState *ge, uint32_t fmt, uint32_t w, uint32_t h) {
+    if (!s_pack_enabled || !s_pack_count) return 0;
+    if (pack_has_dims(fmt, w, h)) return 1;
+    const ReachEntry *re = reach_find(ge, 0);
+    return re && (re->ru != w || re->rv != h) && pack_has_dims(fmt, re->ru, re->rv);
+}
+
 const SrTexRepImage *sr_texrep_resolve(const GeState *ge, uint32_t present) {
     if (!g_sr_texrep_active || !ge || !ge->tex_enable || ge->clear || !ge->tex_addr)
         return NULL;
@@ -1243,6 +1252,11 @@ const SrTexRepImage *sr_texrep_resolve(const GeState *ge, uint32_t present) {
     int vram = addr_is_vram(addr);
     if (vram && !s_allow_vram && !s_vram_allow) {
         s_stats.vram_skipped++;
+        return NULL;
+    }
+
+    if (!s_dump_enabled && !pack_may_have(ge, fmt, w, h)) {
+        s_stats.size_skipped++;
         return NULL;
     }
 

@@ -691,13 +691,14 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
                    "\"full_hashes\": %llu, \"replacements\": %llu, "
                    "\"dumped\": %llu, \"vram_skipped\": %llu, "
                    "\"reach_growths\": %llu, \"legacy_hits\": %llu, "
-                   "\"bc_uploads\": %llu}\n",
+                   "\"size_skipped\": %llu, \"bc_uploads\": %llu}\n",
                 g_sr_texrep_active ? "true" : "false",
                 (unsigned long long)ts.lookups, (unsigned long long)ts.fast_hits,
                 (unsigned long long)ts.revalidated, (unsigned long long)ts.full_hashes,
                 (unsigned long long)ts.replacements, (unsigned long long)ts.dumped,
                 (unsigned long long)ts.vram_skipped, (unsigned long long)ts.reach_growths,
-                (unsigned long long)ts.legacy_hits, (unsigned long long)ts.bc_uploads);
+                (unsigned long long)ts.legacy_hits, (unsigned long long)ts.size_skipped,
+                (unsigned long long)ts.bc_uploads);
         fputs("  },\n", f);
     }
 
