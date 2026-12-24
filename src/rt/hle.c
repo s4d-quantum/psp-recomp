@@ -16,9 +16,11 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
 #include "audio.h"
+#include "audio_compress.h"
 #include "checkpoint.h"
 #include "atrac_decode.h"
 #include "display_state.h"
+#include "frame_skip.h"
 #include "graphics_config.h"
 #include "input_config.h"
 #include "input_script.h"
@@ -29,6 +31,7 @@
 #include "perf_stats.h"
 #include "pgf.h"
 #include "sas_reverb.h"
+#include "speed_control.h"
 #include "texrep.h"
 #include "settings_path.h"
 #include "nid_names.h"   /* sr_nid_name(): names unknown NIDs in the trap below */
@@ -2740,8 +2743,11 @@ static uint32_t h_AudioSetChannelDataLen(CpuState *s) {
  * behind (voice lagging subtitles) and underran (crackle). Waiting for an empty queue has the
  * same underrun: the producer only wakes after XAudio2 consumes the final submitted block. */
 
+/* While the guest runs fast (speed_control.h) its sound is shortened to fit, and a wait for the host
+ * queue takes correspondingly more of the guest's time. */
 static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, int volr) {
     uint32_t n = ch < 9 ? s_audio_len[ch] : 1024;
+    unsigned rate = sched_rate();
     if (buf && n > 0 && n <= 65536) {
         static int16_t lr[65536 * 2];
         int mono = ch < 9 ? s_audio_fmt[ch] : 0;
@@ -2749,7 +2755,12 @@ static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, i
             if (mono) { int16_t v = (int16_t)MEM_R16(buf + i * 2); lr[i*2] = v; lr[i*2+1] = v; }
             else { lr[i*2] = (int16_t)MEM_R16(buf + i * 4); lr[i*2+1] = (int16_t)MEM_R16(buf + i * 4 + 2); }
         }
-        sr_audio_push((int)ch, lr, (int)n, voll, volr);
+        static SrAudioCompress compress[9];
+        SrAudioCompress *channel = &compress[ch < 9 ? ch : 8];
+        int frames = (int)n;
+        if (rate > 1u || channel->rate > 1u || channel->position < channel->tail_frames)
+            frames = sr_audio_compress(channel, lr, frames, rate, lr);
+        if (frames > 0) sr_audio_push((int)ch, lr, frames, voll, volr);
     }
     int q = sr_audio_queued((int)ch);
     if (q < 0 || n == 0) {                 /* no host audio: open-loop pacing as before */
@@ -2762,7 +2773,7 @@ static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, i
         queue_target = device_target;
     while ((q = sr_audio_queued((int)ch)) > queue_target)
         sched_delay_current(
-            (uint32_t)(q - queue_target) * 1000000u / 44100u);
+            (uint32_t)((uint64_t)(q - queue_target) * 1000000u * rate / 44100u));
     return n;
 }
 static uint32_t h_AudioOutputBlocking(CpuState *s) {
@@ -3159,6 +3170,7 @@ void sr_ctrl_sample(void) {
     s_ctrl_ring[s_ctrl_w].btn = sr_pointer_sample(s_present_count, h_CtrlButtons());
     s_ctrl_ring[s_ctrl_w].lx = lx;
     s_ctrl_ring[s_ctrl_w].ly = ly;
+    sr_speed_vblank(s_ctrl_ring[s_ctrl_w].btn, sr_pointer_press_count());
     s_ctrl_w = (s_ctrl_w + 1) % CTRL_RING;
     if (s_ctrl_w == s_ctrl_r) s_ctrl_r = (s_ctrl_r + 1) % CTRL_RING;  /* drop oldest on overflow */
     sched_wake(CTRL_WAIT_OBJ);
@@ -4144,6 +4156,8 @@ static void runtime_exit_cleanly(int code) {
     _Exit(code);
 }
 
+static int s_capture_waits;  /* a frame capture takes the next present */
+
 static void display_present(const SrDisplayFramebuffer *framebuffer) {
     LONGLONG perf_entry;
     LONGLONG perf_exit;
@@ -4157,6 +4171,14 @@ static void display_present(const SrDisplayFramebuffer *framebuffer) {
         s_last_display_flip_vcount == s_vcount) {
         return;
     }
+    /* Running fast, do not wait for the screen to take a frame it already has. */
+    if (sr_frame_skip_drop(
+            &g_sr_frame_skip, framebuffer->address, sched_rate() > 1u, sr_time_now()) &&
+        !s_capture_waits) {
+        s_last_display_flip_vcount = s_vcount;
+        return;
+    }
+    s_capture_waits = 0;
     present_perf_init();
     perf_entry = present_perf_entry();
     sr_perf_snapshot(&phases);
@@ -4164,11 +4186,14 @@ static void display_present(const SrDisplayFramebuffer *framebuffer) {
         gui_framebuffer_stats(&framebuffer_stats);
     SrPerfCategory previous_category =
         sr_perf_switch(SR_PERF_BACKEND);
+    uint64_t present_start = sr_time_now();
     gui_present(
         framebuffer->address, (int)framebuffer->format,
         framebuffer->stride);
     sr_perf_switch(previous_category);
     perf_exit = present_perf_entry();
+    if (sched_rate() > 1u)
+        sr_frame_skip_presented(&g_sr_frame_skip, present_start, sr_time_now());
     backend_timing_valid =
         gui_last_backend_timing(&backend_timing);
     s_display_flip_count++;
@@ -4226,6 +4251,8 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
     s_last_flip_vcount = s_vcount;
     present_perf_init();
     if (A0) {
+        g_sr_frame_skip.period = sr_time_frequency() / 60u;
+        sr_frame_skip_flip(&g_sr_frame_skip, A0, sr_time_now());
         s_present_count++;
         sr_checkpoint_on_present(
             s_present_count, s_vcount, A0, (int)A2, A1 ? A1 : 512u);
@@ -4253,6 +4280,7 @@ static uint32_t h_DisplaySetFrameBuf(CpuState *s) {
                     gui_capture_next(exact_capture_path);
         }
     }
+    s_capture_waits |= captured_by_d3d12 || exact_captured_by_d3d12;
     /* SR_GEWATCH: interleave presents with GELIST lines to expose draw-vs-present ordering. */
     {
         static int gw = -1, gwa = 0;

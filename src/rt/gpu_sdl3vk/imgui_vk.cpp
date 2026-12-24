@@ -391,6 +391,14 @@ int sr_vk_imgui_build_frame(
                     kUiScaleModeLabels, IM_ARRAYSIZE(kUiScaleModeLabels))) {
                 actions->live_changed = 1;
             }
+            int turn_speed = static_cast<int>(state->draft.turn_speed);
+            if (ImGui::SliderInt(
+                    "Turn Speed-Up", &turn_speed, 1,
+                    static_cast<int>(SR_GRAPHICS_TURN_SPEED_MAX), "%dx",
+                    ImGuiSliderFlags_AlwaysClamp)) {
+                state->draft.turn_speed = static_cast<uint32_t>(turn_speed);
+                actions->live_changed = 1;
+            }
             bool fs = info->is_fullscreen != 0;
             if (ImGui::Checkbox("Fullscreen (F11)", &fs)) {
                 actions->toggle_fullscreen = 1;

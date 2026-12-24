@@ -308,6 +308,7 @@ int main(void) {
     config.ui_scale = 1.75f;
     config.ui_scale_mode = SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR;
     config.input_mode = SR_GRAPHICS_INPUT_MOUSE_KEYBOARD;
+    config.turn_speed = 4;
     check_true(
         "save graphics config",
         sr_graphics_config_save(&config, error, sizeof(error)));
@@ -384,8 +385,8 @@ int main(void) {
                 "saved post_lcd_strength text",
                 strstr(text, "post_lcd_strength = 0.25") != NULL);
             check_true(
-                "saved v6 header text",
-                strstr(text, "# PSP recomp graphics config v6") != NULL);
+                "saved v7 header text",
+                strstr(text, "# PSP recomp graphics config v7") != NULL);
             check_true(
                 "saved aspect_mode text",
                 strstr(text, "aspect_mode = 16:9") != NULL);
@@ -419,6 +420,7 @@ int main(void) {
                     "roundtrip ui_scale_mode",
                     (uint32_t)roundtrip.ui_scale_mode,
                     SR_GRAPHICS_UI_SCALE_SHARP_BILINEAR);
+                check_u32("roundtrip turn_speed", roundtrip.turn_speed, 4);
                 check_u32(
                     "roundtrip input_mode",
                     (uint32_t)roundtrip.input_mode,
@@ -461,6 +463,7 @@ int main(void) {
         check_true("v5 default ui_scale", v5.ui_scale > 0.99f && v5.ui_scale < 1.01f);
         check_u32("v5 default ui_scale_mode", (uint32_t)v5.ui_scale_mode, SR_GRAPHICS_UI_SCALE_AUTO);
         check_u32("v5 default input_mode", (uint32_t)v5.input_mode, SR_GRAPHICS_INPUT_AUTO);
+        check_u32("v5 default turn_speed", v5.turn_speed, 1);
 
         SrGraphicsConfig parsed;
         sr_graphics_config_defaults(&parsed);
@@ -499,6 +502,13 @@ int main(void) {
         check_true(
             "reject invalid input_mode",
             !sr_graphics_config_parse(&parsed, "input_mode = touch\n", error, sizeof(error)));
+        static const char *const bad_speed[] = {
+            "turn_speed = 0\n", "turn_speed = 9\n", "turn_speed = 2.5\n", "turn_speed = 16\n",
+            "turn_speed = fast\n", "turn_speed = 2\nturn_speed = 3\n"};
+        for (size_t i = 0; i < sizeof(bad_speed) / sizeof(bad_speed[0]); i++)
+            check_true(
+                bad_speed[i],
+                !sr_graphics_config_parse(&parsed, bad_speed[i], error, sizeof(error)));
         check_true(
             "reject duplicate aspect_mode",
             !sr_graphics_config_parse(

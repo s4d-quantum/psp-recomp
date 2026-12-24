@@ -17,6 +17,8 @@ void sr_gpu_vram_dirty(uint32_t, uint32_t) {}
 void sr_gpu_vram_prepare_write(uint32_t, uint32_t) {}
 void sr_yield(CpuState *) {}
 int g_sr_texrep_active;
+unsigned sr_graphics_effective_turn_speed(void) { return 1u; }
+void sched_set_rate(unsigned) {}
 void sr_texrep_get_stats(SrTexRepStats *out) {
     if (out) std::memset(out, 0, sizeof(*out));
 }

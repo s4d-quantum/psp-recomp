@@ -5,8 +5,11 @@
 #endif
 
 #include "checkpoint.h"
+#include "frame_skip.h"
+#include "graphics_config.h"
 #include "platform.h"
 #include "recomp.h"
+#include "speed_control.h"
 #include "texrep.h"
 #include "ui_layout.h"
 #include "widescreen.h"
@@ -899,6 +902,20 @@ int sr_checkpoint_write(uint32_t reached_present, int exit_code) {
         fprintf(f, "    \"last_aspect_ratio\": %.6f,\n", (double)ws.last_aspect_ratio);
         fprintf(f, "    \"cull_aabb_calls\": %llu,\n", (unsigned long long)ws.cull_aabb_calls);
         fprintf(f, "    \"cull_mismatched_proj\": %llu\n", (unsigned long long)ws.cull_mismatched_proj);
+        fputs("  },\n", f);
+    }
+
+    {
+        const SrSpeedState *speed = sr_speed_state();
+        fputs("  \"turn_speed\": {\n", f);
+        fprintf(f, "    \"setting\": %u,\n", sr_graphics_effective_turn_speed());
+        fprintf(f, "    \"vblanks\": %llu,\n", (unsigned long long)speed->vblanks);
+        fprintf(f, "    \"span_vblanks\": %llu,\n", (unsigned long long)speed->span_vblanks);
+        fprintf(f, "    \"fast_vblanks\": %llu,\n", (unsigned long long)speed->fast_vblanks);
+        fprintf(f, "    \"spans\": %u,\n", speed->spans);
+        fprintf(f, "    \"cancels\": %u,\n", speed->cancels);
+        fprintf(f, "    \"frames_drawn\": %u,\n", g_sr_frame_skip.drawn);
+        fprintf(f, "    \"frames_skipped\": %u\n", g_sr_frame_skip.skipped);
         fputs("  },\n", f);
     }
 

@@ -39,6 +39,8 @@ void sr_pointer_set_enabled(int enabled);
 int sr_pointer_active(void);
 /* True once the player has pressed a button or turned the wheel. */
 int sr_pointer_used(void);
+/* Button presses so far, whether or not a handler took them. */
+uint32_t sr_pointer_press_count(void);
 /* The game consumed the latched pad samples. */
 void sr_pointer_note_pad_read(void);
 

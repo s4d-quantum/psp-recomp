@@ -16,6 +16,7 @@ extern "C" {
 #define SR_TEXTURE_SCALE_MAX 5u
 #define SR_GRAPHICS_UI_SCALE_MIN 0.50f
 #define SR_GRAPHICS_UI_SCALE_MAX 4.00f
+#define SR_GRAPHICS_TURN_SPEED_MAX 8u
 
 enum SrGraphicsRenderer {
     SR_GRAPHICS_RENDERER_AUTO,
@@ -82,6 +83,7 @@ typedef struct SrGraphicsConfig {
     float ui_scale;
     int ui_scale_mode;
     int input_mode;
+    uint32_t turn_speed;
 } SrGraphicsConfig;
 
 typedef struct SrGraphicsAutoCaps {
@@ -127,6 +129,9 @@ const char *sr_graphics_ui_scale_mode_name(int ui_scale_mode);
 int sr_graphics_ui_scale_mode_from_name(const char *name);
 float sr_graphics_effective_ui_scale(void);
 int sr_graphics_effective_ui_scale_mode(void);
+/* 1 to 8, or 0 when text is not one of them. */
+unsigned sr_graphics_turn_speed_from_text(const char *text);
+unsigned sr_graphics_effective_turn_speed(void);
 const char *sr_graphics_input_mode_name(int input_mode);
 int sr_graphics_config_set_live(
     const SrGraphicsConfig *config, char *error, size_t error_size);

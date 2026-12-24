@@ -131,6 +131,12 @@ static int ui_scale_mode_from_name(const char *name) {
     return -1;
 }
 
+unsigned sr_graphics_turn_speed_from_text(const char *text) {
+    if (!text || text[0] < '1' || text[0] > '0' + (int)SR_GRAPHICS_TURN_SPEED_MAX || text[1])
+        return 0u;
+    return (unsigned)(text[0] - '0');
+}
+
 int sr_graphics_ui_scale_mode_from_name(const char *name) {
     return ui_scale_mode_from_name(name);
 }
@@ -171,6 +177,7 @@ void sr_graphics_config_defaults(SrGraphicsConfig *config) {
     config->aspect_mode = SR_GRAPHICS_ASPECT_NATIVE;
     config->ui_scale = 1.00f;
     config->ui_scale_mode = SR_GRAPHICS_UI_SCALE_AUTO;
+    config->turn_speed = 1u;
     config->input_mode = SR_GRAPHICS_INPUT_AUTO;
 }
 
@@ -611,6 +618,23 @@ int sr_graphics_config_parse(
             }
             seen |= setting;
             config->input_mode = mode;
+        } else if (text_equal(name, "turn_speed")) {
+            unsigned speed = sr_graphics_turn_speed_from_text(value);
+            setting = 131072u;
+            if (!speed) {
+                set_error(
+                    error, error_size, line_number,
+                    "turn_speed must be a whole number from 1 to 8", value);
+                return 0;
+            }
+            if (seen & setting) {
+                set_error(
+                    error, error_size, line_number,
+                    "duplicate setting", name);
+                return 0;
+            }
+            seen |= setting;
+            config->turn_speed = speed;
         } else {
             set_error(
                 error, error_size, line_number,
@@ -793,7 +817,8 @@ static int validate_config(
         !valid_float_range(config->post_lcd_strength, 0.0f, 1.0f) ||
         !valid_float_range(
             config->ui_scale, SR_GRAPHICS_UI_SCALE_MIN,
-            SR_GRAPHICS_UI_SCALE_MAX)) {
+            SR_GRAPHICS_UI_SCALE_MAX) ||
+        config->turn_speed < 1u || config->turn_speed > SR_GRAPHICS_TURN_SPEED_MAX) {
         set_error(
             error, error_size, 0,
             "graphics config contains invalid values", NULL);
@@ -864,6 +889,14 @@ int sr_graphics_effective_ui_scale_mode(void) {
     return SR_GRAPHICS_UI_SCALE_AUTO;
 }
 
+unsigned sr_graphics_effective_turn_speed(void) {
+    if (!(s_initialized && s_live_aspect_override)) {
+        unsigned parsed = sr_graphics_turn_speed_from_text(getenv("SR_TURN_SPEED"));
+        if (parsed) return parsed;
+    }
+    return s_initialized ? s_config.turn_speed : 1u;
+}
+
 int sr_graphics_config_save(
     const SrGraphicsConfig *config, char *error, size_t error_size) {
     char temporary[1100];
@@ -910,7 +943,7 @@ int sr_graphics_config_save(
     }
     ok = fprintf(
             file,
-        "# PSP recomp graphics config v6\n"
+        "# PSP recomp graphics config v7\n"
         "renderer = %s\n"
         "quality = %s\n"
         "internal_resolution = %u\n"
@@ -927,7 +960,8 @@ int sr_graphics_config_save(
         "aspect_mode = %s\n"
         "ui_scale = %.2f\n"
         "ui_scale_mode = %s\n"
-        "input_mode = %s\n",
+        "input_mode = %s\n"
+        "turn_speed = %u\n",
         renderer, quality, config->internal_resolution,
         config->texture_scale, config->d3d12_full_rate,
         anti_aliasing, config->skip_startup ? "on" : "off",
@@ -940,7 +974,8 @@ int sr_graphics_config_save(
         aspect,
         config->ui_scale,
         ui_scale_mode,
-        input_mode) > 0 &&
+        input_mode,
+        config->turn_speed) > 0 &&
          sr_file_commit(file);
     if (fclose(file) != 0) ok = 0;
     if (!ok) {

@@ -30,6 +30,7 @@ static SrPointerHandler s_handler;
 static int s_enabled = -1;
 static int s_seen_event;
 static int s_used;
+static uint32_t s_press_count;
 static SrPointerState s_state;
 static float s_wheel;
 static ScriptEvent s_events[SCRIPT_MAX_EVENTS];
@@ -57,6 +58,10 @@ int sr_pointer_used(void) {
     return s_used;
 }
 
+uint32_t sr_pointer_press_count(void) {
+    return s_press_count;
+}
+
 void sr_pointer_note_pad_read(void) {
     s_state.pad_reads++;
 }
@@ -74,6 +79,7 @@ void sr_pointer_host_motion(
 
 void sr_pointer_host_press(uint32_t button) {
     s_state.presses |= button;
+    s_press_count++;
     s_seen_event = 1;
     s_used = 1;
 }

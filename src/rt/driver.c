@@ -284,6 +284,7 @@ static void set_environment(const char *name, const char *value) {
  *   --ui-layer <policy>  split UI layer: auto|on|off (SR_UI_LAYER)
  *   --mouse <file>       deterministic mouse script, see pointer_input.h
  *   --mouse-control <m>  mouse drives the game's cursors: on|off (SR_POINTER)
+ *   --turn-speed <n>     enemy turns and unit actions at n times normal speed, 1 to 8 (SR_TURN_SPEED)
  *   --overlay            open the Dear ImGui settings overlay on start (SR_OVERLAY_OPEN=1)
  * Returns the new argc, or -1 after printing an error. */
 static int take_player_options(
@@ -312,7 +313,8 @@ static int take_player_options(
                           strcmp(name, "--ui-scale-mode") == 0 ||
                           strcmp(name, "--ui-layer") == 0 ||
                           strcmp(name, "--mouse") == 0 ||
-                          strcmp(name, "--mouse-control") == 0;
+                          strcmp(name, "--mouse-control") == 0 ||
+                          strcmp(name, "--turn-speed") == 0;
         if (takes_value) {
             const char *value = i + 1 < argc ? argv[i + 1] : NULL;
             if (!value || !value[0]) {
@@ -422,6 +424,12 @@ static int take_player_options(
                     return -1;
                 }
                 set_environment("SR_POINTER", value[1] == 'n' ? "1" : "0");
+            } else if (strcmp(name, "--turn-speed") == 0) {
+                if (!sr_graphics_turn_speed_from_text(value)) {
+                    fprintf(stderr, "invalid --turn-speed value '%s' (expected 1 to 8)\n", value);
+                    return -1;
+                }
+                set_environment("SR_TURN_SPEED", value);
             }
             continue;
         }

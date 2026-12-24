@@ -20,6 +20,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 #include "recomp.h"
+#include "frame_skip.h"
 #include "ge_patch_math.h"
 #include "ge_shared.h"
 #include "ge_tnl.h"
@@ -4615,6 +4616,10 @@ static ModelVtx *decode_patch_controls(
     return control;
 }
 
+static int draw_is_skipped(void) {
+    return sr_frame_skip_draw(&g_sr_frame_skip, ge.fbp, sched_rate() > 1u, sr_time_now());
+}
+
 static void advance_patch_vertices(
     int count, int index_format, const VFmt *vf) {
     if (index_format)
@@ -4635,6 +4640,7 @@ static void draw_bezier(uint32_t op) {
     uint32_t vbase = ge.vaddr;
     uint32_t ibase = ge.iaddr;
     advance_patch_vertices(count, index_format, &vf);
+    if (draw_is_skipped()) return;
     int patch_u = (points_u - 1) / 3;
     int patch_v = (points_v - 1) / 3;
     if (points_u < 4 || points_v < 4 ||
@@ -4718,6 +4724,7 @@ static void draw_spline(uint32_t op) {
     uint32_t vbase = ge.vaddr;
     uint32_t ibase = ge.iaddr;
     advance_patch_vertices(count, index_format, &vf);
+    if (draw_is_skipped()) return;
     int patch_u = points_u - 3;
     int patch_v = points_v - 3;
     if (patch_u < 1 || patch_v < 1) return;
@@ -4911,6 +4918,7 @@ static void draw_prim(uint32_t op) {
     /* Advance vertex/index pointer (PPSSPP GPUCommon::AdvanceVerts). */
     if (idxfmt) ge.iaddr += (uint32_t)(count << (idxfmt - 1));
     else        ge.vaddr += (uint32_t)(count * vf.stride);
+    if (draw_is_skipped()) return;
 
     /* ---- THROUGH-MODE (2D, screen coords) ---- */
     if (vf.through) {

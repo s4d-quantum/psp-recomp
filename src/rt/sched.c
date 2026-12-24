@@ -195,6 +195,7 @@ static int s_pace_on = -1;
 static int s_permanent_turbo;
 static int s_fast_forwarding;
 static uint32_t s_fast_forward_present;
+static unsigned s_rate = 1;          /* guest seconds per host second while pacing to real time */
 static LARGE_INTEGER s_qfreq;
 static LONGLONG s_qpc0;
 static double s_vbl_next;            /* QPC counts: when the next vblank is due */
@@ -210,7 +211,14 @@ static uint32_t configured_fast_forward_present(void) {
 }
 
 static void vbl_next_us_sync(void) {
-    s_vbl_next_us = (uint64_t)((s_vbl_next - (double)s_qpc0) * 1000000.0 / (double)s_qfreq.QuadPart);
+    s_vbl_next_us = (uint64_t)(
+        (s_vbl_next - (double)s_qpc0) * 1000000.0 * s_rate / (double)s_qfreq.QuadPart);
+}
+
+/* Make the virtual clock go on from s_vtime_us at host time now. */
+static void rebase_clock(LONGLONG now) {
+    s_qpc0 = now -
+        (LONGLONG)((double)s_vtime_us * (double)s_qfreq.QuadPart / (1000000.0 * s_rate));
 }
 
 static void pace_setup(void) {
@@ -259,9 +267,7 @@ static void pace_update_mode(void) {
     QueryPerformanceCounter(&now);
     s_fast_forwarding = 0;
     s_pace_on = 1;
-    s_qpc0 =
-        now.QuadPart -
-        (LONGLONG)((double)s_vtime_us * (double)s_qfreq.QuadPart / 1000000.0);
+    rebase_clock(now.QuadPart);
     s_vbl_next = (double)now.QuadPart;
     vbl_next_us_sync();
     fprintf(
@@ -294,11 +300,7 @@ void sched_host_resumed(void) {
     if (s_pace_on <= 0) return;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    s_qpc0 =
-        now.QuadPart -
-        (LONGLONG)(
-            (double)s_vtime_us *
-            (double)s_qfreq.QuadPart / 1000000.0);
+    rebase_clock(now.QuadPart);
     s_vbl_next = (double)now.QuadPart;
     vbl_next_us_sync();
     fprintf(stderr, "scheduler: host clock rebased after resume\n");
@@ -306,7 +308,8 @@ void sched_host_resumed(void) {
 
 static uint64_t qpc_us(void) {
     LARGE_INTEGER c; QueryPerformanceCounter(&c);
-    return (uint64_t)((double)(c.QuadPart - s_qpc0) * 1000000.0 / (double)s_qfreq.QuadPart);
+    return (uint64_t)(
+        (double)(c.QuadPart - s_qpc0) * 1000000.0 * s_rate / (double)s_qfreq.QuadPart);
 }
 
 /* Advance the virtual clock to "now" (real-time mode only; monotonic). */
@@ -318,12 +321,34 @@ static void vtime_refresh(void) {
     }
 }
 
+/* Run the guest's clock and its vblanks at rate times real time. The guest cannot tell: each vblank
+ * is still 1/59.94 s of its own time. Without real-time pacing (turbo) there is nothing to scale. */
+void sched_set_rate(unsigned rate) {
+    LARGE_INTEGER now;
+    unsigned previous = s_rate;
+    if (rate < 1u) rate = 1u;
+    if (rate == previous) return;
+    vtime_refresh();
+    QueryPerformanceCounter(&now);
+    s_rate = rate;
+    if (!s_pace_on) return;
+    rebase_clock(now.QuadPart);
+    if (s_vbl_next > (double)now.QuadPart)
+        s_vbl_next = (double)now.QuadPart +
+            (s_vbl_next - (double)now.QuadPart) * previous / rate;
+    vbl_next_us_sync();
+}
+
+unsigned sched_rate(void) {
+    return s_pace_on > 0 ? s_rate : 1u;
+}
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     for (;;) {
         uint64_t now = qpc_us();
         if (now >= target_us) break;
-        uint64_t d = target_us - now;
+        uint64_t d = (target_us - now) / s_rate;
         if (d > 2000) Sleep((DWORD)((d - 1000) / 1000));
         else if (d > 300) Sleep(1);
         /* else spin out the remainder via the loop */
@@ -340,7 +365,7 @@ static void sleep_until_us(uint64_t target_us) {
 static void vblank_pace(void) {
     pace_update_mode();
     if (!s_pace_on) { s_vtime_us += 16667; return; }   /* turbo: virtual frame per vblank */
-    double period = (double)s_qfreq.QuadPart / 59.94;
+    double period = (double)s_qfreq.QuadPart / (59.94 * s_rate);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if (s_vbl_next > (double)now.QuadPart) {
         double ms = (s_vbl_next - (double)now.QuadPart) * 1000.0 / (double)s_qfreq.QuadPart;
@@ -360,7 +385,8 @@ static uint64_t vblank_due_us(void) {
     if (!s_pace_on) return 0;
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if ((double)now.QuadPart >= s_vbl_next) return 0;
-    return (uint64_t)((s_vbl_next - (double)now.QuadPart) * 1000000.0 / (double)s_qfreq.QuadPart);
+    return (uint64_t)(
+        (s_vbl_next - (double)now.QuadPart) * 1000000.0 * s_rate / (double)s_qfreq.QuadPart);
 }
 
 /* One vblank: pace to real time, release sceDisplayWaitVblankStart waiters, run every enabled

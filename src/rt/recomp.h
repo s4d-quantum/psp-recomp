@@ -391,6 +391,8 @@ void     sched_block_on(uint32_t obj);              /* block current thread unti
 void     sched_wait_vblank(void);                   /* block current thread until the next delivered vblank */
 int      sched_vbl_paced(void);
 int      sched_fast_forwarding(void);
+void     sched_set_rate(unsigned rate);
+unsigned sched_rate(void);   /* 1 unless speed_control.h runs the guest faster */
 void     sched_host_resumed(void);
 int      sched_block_on_timeout(uint32_t obj, uint32_t usec);  /* returns 1 if timed out */
 int      sched_wake(uint32_t obj);                  /* ready all threads blocked on obj; returns how many */
