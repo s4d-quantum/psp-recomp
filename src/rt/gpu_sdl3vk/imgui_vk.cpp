@@ -290,6 +290,11 @@ void build_controls(const SrVkImguiFrameInfo *info, SrVkImguiActions *actions) {
         ImGui::TextUnformatted("Controller: none");
     static const char *const kStyles[] = {"Automatic", "Xbox", "PlayStation", "Nintendo"};
     changed |= ImGui::Combo("Button Names", &edit.button_style, kStyles, IM_ARRAYSIZE(kStyles));
+    bool prompts = edit.game_prompts != 0;
+    if (ImGui::Checkbox("Show my buttons in the game's prompts", &prompts)) {
+        edit.game_prompts = prompts ? 1 : 0;
+        changed = true;
+    }
     bool pointer = edit.pointer_enabled != 0;
     if (ImGui::Checkbox("Mouse moves the game's cursor", &pointer)) {
         edit.pointer_enabled = pointer ? 1 : 0;

@@ -24,6 +24,7 @@
 #include "present_cache.h"
 #include "present_layout.h"
 #include "../audio.h"
+#include "../button_icons.h"
 #include "../diagnostics.h"
 #include "../host_lifecycle.h"
 #include "../input_config.h"
@@ -589,6 +590,7 @@ static void use_gamepad(SDL_Gamepad *pad) {
     s_pad = pad;
     clear_input_state();
     if (pad) sr_input_prompt_set_detected_style(sr_input_sdl_style(pad));
+    sr_input_prompt_set_device(pad ? SR_INPUT_GAMEPAD : SR_INPUT_KEYBOARD);
     if (sr_vk_imgui_is_initialized()) sr_vk_imgui_set_gamepad(pad);
 }
 
@@ -1252,6 +1254,17 @@ static int mouse_binding_down(void *context, int button) {
     return sr_input_sdl_mouse_down(context, button);
 }
 
+/* Runs without a player show the game as it is, unless SR_GAME_PROMPTS=1. */
+static int game_prompts_enabled(void) {
+    static int setting = -2;
+    if (setting == -2) {
+        const char *value = getenv("SR_GAME_PROMPTS");
+        setting = value && *value ? atoi(value) != 0 : getenv("SR_HEADLESS") ? 0 : -1;
+    }
+    const SrInputConfig *config = sr_input_config_get();
+    return setting >= 0 ? setting : config && config->game_prompts;
+}
+
 static void poll_input(int *quit, int *redraw) {
     SDL_Event ev;
     if (SDL_GetAtomicInt(&s_terminate_requested))
@@ -1397,6 +1410,7 @@ static void poll_input(int *quit, int *redraw) {
     }
 
     s_pad_present = s_pad != NULL;
+    sr_button_icons_update(game_prompts_enabled());
     if (s_rebind.active && !s_overlay.visible) sr_input_capture_cancel(&s_rebind);
     if (!sr_host_lifecycle_input_active(&s_lifecycle)) {
         clear_input_state();

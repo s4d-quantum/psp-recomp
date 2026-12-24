@@ -151,7 +151,7 @@ static void test_log(const char *folder, const char *path) {
 
 int main(void) {
     char folder[SR_PATH_MAX], logs[SR_PATH_MAX + 32], path[SR_PATH_MAX + 64], saves[SR_PATH_MAX + 32];
-    char root[SR_TEST_PATH_MAX];
+    char root[SR_PATH_MAX - 48]; /* leaves room for the name */
     CHECK(sr_test_temp_directory(root, sizeof(root)));
     snprintf(folder, sizeof(folder), "%s/sr-diagnostics-test-%lu", root, sr_test_process_id());
     CHECK(sr_test_mkdir(folder));

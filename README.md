@@ -379,6 +379,20 @@ built-in defaults without reading or writing a file. An untouched generated
 v1, v2, or v3 config is migrated automatically to the v4 PC defaults;
 customized older files retain their bindings and inherit the disabled
 twin-stick defaults.
+In the SDL3/Vulkan window the F1 overlay edits the bindings of the controller,
+the keyboard and the mouse, and swaps Circle and Cross. Saving there writes
+`input.ini` again without added comments. Two more settings:
+
+- `button_names = auto|xbox|playstation|nintendo`: how controller buttons are
+  named on screen. `auto` follows the controller in use.
+- `game_prompts = true|false`: show the player's button or key in the game's own
+  prompts. The title supplies a table of the pictures that have a button in them
+  (`src/rt/button_icons.h`). Guest memory does not change.
+  `SR_GAME_PROMPTS=1` turns it on in `SR_HEADLESS` runs, where it is off.
+
+SDL's controller database can be extended with a `gamecontrollerdb.txt` in the
+data folder or beside the program.
+
 Set `SR_GRAPHICS_CONFIG=<path>` or `SR_SETTINGS_DIR=<directory>` for isolated
 automation. `SR_GRAPHICS_CONFIG=0` uses the built-in graphics defaults without
 opening the first-run launcher or reading/writing a file.
@@ -404,10 +418,18 @@ line:
 - `--saves list|backups|restore|export|import ...` works on the save folders
   and exits without starting the game; it must be the last option, after
   `--data-dir`. Needs `SR_SAVE_GAME_ID` (the disc ID) at compile time.
-- `--log <file>` copies everything printed to stderr into a log file, keeping
-  the previous run's as `<name>.previous.log`. With a data folder the game logs
-  to `logs/<exe>.log` unless `SR_LOG=0`; `SR_LOG_FILE` sets the path. The crash
-  handler flushes the log before the process ends.
+- `--log <file>` copies everything printed to stderr into a log file. The logs
+  of the four runs before are kept as `<name>.previous.log`,
+  `<name>.previous-2.log` and so on. A run that prints more than 8 MB is split
+  into `<name>.start.log`, `<name>.middle.log` and the newest part. With a data
+  folder the game logs to `logs/<exe>.log` unless `SR_LOG=0`; `SR_LOG_FILE`
+  sets the path. A crash writes its signal or exception and a call stack to the
+  log before the process ends.
+- `--diagnostics [file.zip]` puts the logs, the settings and a description of
+  the computer in one zip file and exits without starting the game; it must be
+  the last option. By default the file goes into `diagnostics/` in the data
+  folder. It holds no saves or disc data, and the user name and home folder are
+  taken out. The Vulkan settings overlay has a button for the same.
 - `--fullscreen` starts full screen (`SR_FULLSCREEN=1`; `0` forces a window).
   `RECOMPLAUNCHER_MODE=bigpicture` also starts full screen. F11 toggles it in
   the GDI, D3D12 and Vulkan windows.

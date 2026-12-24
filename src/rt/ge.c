@@ -28,6 +28,7 @@
 #include "perf_stats.h"
 #include "platform.h"
 #include "texrep.h"
+#include "button_icons.h"
 #include "ui_layout.h"
 #include "widescreen.h"
 
@@ -1016,6 +1017,8 @@ static uint32_t s_texel_cache_generation = 1;
 static void texel_cache_begin(void) {
     s_texrep_img = g_sr_texrep_active
         ? sr_texrep_resolve(&ge, sr_present_count()) : NULL;
+    if (!s_texrep_img && g_sr_button_icons_active)
+        s_texrep_img = sr_button_icons_resolve(&ge);
     s_texel_cache_generation++;
     if (!s_texel_cache_generation) {
         memset(s_texel_cache, 0, sizeof(s_texel_cache));

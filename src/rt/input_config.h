@@ -124,6 +124,7 @@ typedef struct SrInputConfig {
     int aim_invert_y;
     int pointer_enabled;   /* mouse drives the game's own cursors (pointer_input.h) */
     int button_style;      /* SR_INPUT_STYLE_* */
+    int game_prompts;      /* the game's prompts show the player's buttons (button_icons.h) */
 } SrInputConfig;
 
 typedef int (*SrInputDownFn)(void *context, int value);

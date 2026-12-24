@@ -41,6 +41,7 @@ enum {
     SETTING_AIM_INVERT_Y,
     SETTING_POINTER_ENABLED,
     SETTING_BUTTON_NAMES,
+    SETTING_GAME_PROMPTS,
 };
 
 #define PSP_CTRL_UP 0x0010u
@@ -215,6 +216,7 @@ void sr_input_config_defaults(SrInputConfig *config) {
     config->aim_invert_x = 0;
     config->aim_invert_y = 0;
     config->pointer_enabled = 1;
+    config->game_prompts = 1;
 }
 
 void sr_input_config_apply_twin_stick_defaults(SrInputConfig *config) {
@@ -515,6 +517,8 @@ int sr_input_config_parse(
             setting = SETTING_POINTER_ENABLED;
         } else if (text_equal(name, "button_names")) {
             setting = SETTING_BUTTON_NAMES;
+        } else if (text_equal(name, "game_prompts")) {
+            setting = SETTING_GAME_PROMPTS;
         }
         if (setting < 0) {
             set_error(error, error_size, line_number, "unknown setting", name);
@@ -547,7 +551,8 @@ int sr_input_config_parse(
             text_equal(name, "movement.invert_y") ||
             text_equal(name, "aim.invert_x") ||
             text_equal(name, "aim.invert_y") ||
-            text_equal(name, "pointer.enabled")) {
+            text_equal(name, "pointer.enabled") ||
+            text_equal(name, "game_prompts")) {
             int parsed;
             if (text_equal(value, "true") || strcmp(value, "1") == 0)
                 parsed = 1;
@@ -569,6 +574,8 @@ int sr_input_config_parse(
                 config->aim_invert_x = parsed;
             else if (text_equal(name, "pointer.enabled"))
                 config->pointer_enabled = parsed;
+            else if (text_equal(name, "game_prompts"))
+                config->game_prompts = parsed;
             else
                 config->aim_invert_y = parsed;
         } else {
@@ -910,12 +917,15 @@ static int write_config(FILE *file, const SrInputConfig *config) {
             "# Mouse moves the game's own cursors; left and right buttons are then OK and cancel\n"
             "pointer.enabled = %s\n"
             "# Names of the controller's buttons on screen: auto, xbox, playstation or nintendo\n"
-            "button_names = %s\n",
+            "button_names = %s\n"
+            "# The game's own prompts show the buttons set here instead of the PSP's\n"
+            "game_prompts = %s\n",
             config->deadzone,
             config->curve,
             config->invert_y ? "true" : "false",
             config->pointer_enabled ? "true" : "false",
-            s_style_names[config->button_style].name) <= 0) {
+            s_style_names[config->button_style].name,
+            config->game_prompts ? "true" : "false") <= 0) {
         return 0;
     }
 #if SR_ENABLE_KZL_TWIN_STICK
@@ -1056,7 +1066,8 @@ static int is_default_config(const SrInputConfig *config) {
            config->aim_invert_x == defaults.aim_invert_x &&
            config->aim_invert_y == defaults.aim_invert_y &&
            config->pointer_enabled == defaults.pointer_enabled &&
-           config->button_style == defaults.button_style;
+           config->button_style == defaults.button_style &&
+           config->game_prompts == defaults.game_prompts;
 }
 
 int sr_input_init(void) {

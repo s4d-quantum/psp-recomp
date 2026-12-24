@@ -49,6 +49,7 @@
 #include "../platform.h"
 #include "../texture_scaler.h"
 #include "../texrep.h"
+#include "../button_icons.h"
 #include "../ui_layout.h"
 #include "../widescreen.h"
 
@@ -527,6 +528,7 @@ static int configure_render_scale(const SrGraphicsConfig *config) {
         return 0;
     }
     s_render_scale = scale;
+    sr_button_icons_set_scale(scale);
     return 1;
 }
 
@@ -2952,8 +2954,10 @@ static VkDescriptorSet tex_get_impl(void) {
     }
     int clamp_u = s_ge->tex_wrap & 1, clamp_v = (s_ge->tex_wrap >> 8) & 1;
     s_texrep_bound = 0;
-    if (g_sr_texrep_active) {
-        const SrTexRepImage *rep = sr_texrep_resolve(s_ge, sr_present_count());
+    if (g_sr_texrep_active || g_sr_button_icons_active) {
+        const SrTexRepImage *rep =
+            g_sr_texrep_active ? sr_texrep_resolve(s_ge, sr_present_count()) : NULL;
+        if (!rep && g_sr_button_icons_active) rep = sr_button_icons_resolve(s_ge);
         if (rep) {
             uint32_t kw = rep->key_width ? rep->key_width : (uint32_t)w;
             uint32_t kh = rep->key_height ? rep->key_height : (uint32_t)h;
@@ -3361,6 +3365,7 @@ typedef struct {
     int persp, sprite;
     uint32_t flushgen;
     uint32_t texrep_reach_gen; /* texture keys change when a sampled reach grows */
+    uint32_t button_icons_gen;
     int ui_pass, ui_layer, ui_filter;
     SrUiTransform ui_tx; /* the scissor follows it */
 } StateSnap;
@@ -3403,6 +3408,7 @@ static void snap_fill(StateSnap *o, int persp, int sprite) {
     o->persp = persp; o->sprite = sprite;
     o->flushgen = s_flushgen;
     o->texrep_reach_gen = g_sr_texrep_active ? sr_texrep_reach_generation() : 0u;
+    o->button_icons_gen = sr_button_icons_generation();
     o->ui_pass = s_ui_pass_recording;
     if (s_ui_pass_recording) o->ui_tx = s_ui_cur_tx;
     o->ui_layer = s_ui_pass_recording ? s_ui_cur_layer : 0;
@@ -5352,6 +5358,7 @@ static void gegpu_shutdown(void) {
     free(s_texscaled);
     s_texscaled = NULL;
     s_render_scale = 1u;
+    sr_button_icons_set_scale(1u);
     s_texture_scale = 1u;
     s_sync_texture_decode = 0;
     s_verify_texture_decode = 0;
